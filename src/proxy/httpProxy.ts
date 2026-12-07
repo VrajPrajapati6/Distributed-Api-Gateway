@@ -1,0 +1,133 @@
+import http from 'node:http';
+import https from 'node:https';
+import type { ConnectionPoolConfig } from '../config/types.js';
+import type { RequestContext } from '../core/context.js';
+import { BadGatewayError, ClientAbortedError, GatewayTimeoutError } from '../core/errors.js';
+import type { UpstreamInstance } from '../core/registry.js';
+import { AgentPool } from './agentPool.js';
+import { buildDownstreamHeaders, buildUpstreamHeaders } from './headers.js';
+
+export interface ForwardOptions {
+  target: UpstreamInstance;
+  upstreamPath: string;
+  preserveHostHeader: boolean;
+  connectionPool?: ConnectionPoolConfig;
+  viaLabel?: string;
+}
+
+/** Extension seam for Phase 3 circuit breakers and retry decorators. */
+export interface UpstreamTransport {
+  forward(ctx: RequestContext, options: ForwardOptions): Promise<void>;
+}
+
+/** Streaming HTTP/1.1 reverse proxy with pooled sockets, backpressure, and abort propagation. */
+export class HttpProxyClient implements UpstreamTransport {
+  constructor(private readonly agentPool: AgentPool) {}
+
+  forward(ctx: RequestContext, opts: ForwardOptions): Promise<void> {
+    const { signal } = ctx.abortController;
+    if (signal.aborted) return Promise.reject(toAbortError(signal.reason));
+
+    const targetUrl = opts.target.url;
+    const isHttps = targetUrl.protocol === 'https:';
+    const requestFn = isHttps ? https.request : http.request;
+    const agent = this.agentPool.getAgent(`${opts.target.serviceName}:${targetUrl.host}`, targetUrl.protocol, opts.connectionPool);
+
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      let upstreamRes: http.IncomingMessage | undefined;
+
+      const settle = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        ctx.req.off('error', onClientReqError);
+        ctx.res.off('error', onClientResError);
+        if (err) reject(err);
+        else resolve();
+      };
+
+      const proxyReq = requestFn({
+        protocol: targetUrl.protocol,
+        hostname: targetUrl.hostname,
+        port: targetUrl.port ? Number(targetUrl.port) : isHttps ? 443 : 80,
+        method: ctx.method,
+        path: opts.upstreamPath,
+        headers: buildUpstreamHeaders(ctx, {
+          targetHost: targetUrl.host,
+          preserveHostHeader: opts.preserveHostHeader,
+          viaLabel: opts.viaLabel,
+        }),
+        agent,
+      });
+
+      const onAbort = () => {
+        const err = toAbortError(signal.reason);
+        proxyReq.destroy(err);
+        upstreamRes?.destroy(err);
+        if (ctx.res.headersSent && !ctx.res.writableEnded) ctx.res.destroy();
+        settle(err);
+      };
+      const onClientReqError = (err: Error) => {
+        proxyReq.destroy(err);
+        settle(new ClientAbortedError('Inbound request stream failed', err));
+      };
+      const onClientResError = (err: Error) => {
+        proxyReq.destroy(err);
+        upstreamRes?.destroy(err);
+        settle(new ClientAbortedError('Outbound response stream failed', err));
+      };
+
+      signal.addEventListener('abort', onAbort, { once: true });
+      ctx.req.on('error', onClientReqError);
+      ctx.res.on('error', onClientResError);
+
+      proxyReq.on('error', (err: NodeJS.ErrnoException) => {
+        if (signal.aborted) return settle(toAbortError(signal.reason));
+        if (err.code === 'ETIMEDOUT' || err.code === 'ESOCKETTIMEDOUT') {
+          return settle(new GatewayTimeoutError(`Upstream "${opts.target.serviceName}" socket timed out`, { service: opts.target.serviceName }, err));
+        }
+        if (ctx.res.headersSent && !ctx.res.writableEnded) ctx.res.destroy(err);
+        settle(new BadGatewayError(`Upstream "${opts.target.serviceName}" failed: ${err.message}`, { service: opts.target.serviceName, code: err.code }, err));
+      });
+
+      proxyReq.on('response', (res) => {
+        upstreamRes = res;
+        ctx.upstreamStatusCode = res.statusCode ?? 502;
+        if (signal.aborted || ctx.res.destroyed) {
+          res.destroy();
+          return settle(toAbortError(signal.reason));
+        }
+
+        try {
+          ctx.res.writeHead(ctx.upstreamStatusCode, res.statusMessage, buildDownstreamHeaders(res.headers, {
+            requestId: ctx.requestId,
+            traceId: ctx.traceId,
+            viaLabel: opts.viaLabel,
+          }));
+        } catch (err) {
+          res.destroy();
+          return settle(new BadGatewayError('Failed to write upstream response headers', { service: opts.target.serviceName }, err));
+        }
+
+        res.on('error', (err) => {
+          if (!ctx.res.writableEnded) ctx.res.destroy(err);
+          settle(new BadGatewayError(`Upstream response stream error from "${opts.target.serviceName}"`, { service: opts.target.serviceName }, err));
+        });
+        res.on('aborted', () => {
+          if (!ctx.res.writableEnded) ctx.res.destroy();
+          settle(new BadGatewayError(`Upstream "${opts.target.serviceName}" aborted response mid-stream`, { service: opts.target.serviceName }));
+        });
+        ctx.res.once('finish', () => settle());
+        res.pipe(ctx.res);
+      });
+
+      ctx.req.pipe(proxyReq);
+    });
+  }
+}
+
+const toAbortError = (reason: unknown): Error =>
+  reason instanceof GatewayTimeoutError || reason instanceof ClientAbortedError
+    ? reason
+    : new ClientAbortedError('Request aborted', reason);
