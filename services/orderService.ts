@@ -24,7 +24,13 @@ export function startOrderService(port = 4002): Promise<RunningService> {
           const id = body.id ?? `ord-${orders.size + 1}`;
           const order = { id, userId: body.userId ?? '101', total: body.total ?? 100, status: 'CREATED' };
           orders.set(id, order);
-          sendJson(res, 201, { service: 'order-service', order, requestId: headers['x-request-id'] });
+          sendJson(res, 201, {
+            service: 'order-service',
+            order,
+            requestId: headers['x-request-id'],
+            authenticatedSubject: headers['x-auth-subject'],
+            authenticatedRoles: headers['x-auth-roles'],
+          });
         },
       },
       {

@@ -19,6 +19,8 @@ export function startPaymentService(port = 4003): Promise<RunningService> {
             amount: body.amount ?? 49.99,
             currency: body.currency ?? 'USD',
             traceId: headers['x-trace-id'],
+            authenticatedSubject: headers['x-auth-subject'],
+            authenticatedRoles: headers['x-auth-roles'],
           });
         },
       },

@@ -1,14 +1,17 @@
+import type { GatewayConfig } from '../config/types.js';
 import {
   ClientAbortedError,
   GatewayError,
   GatewayTimeoutError,
   MethodNotAllowedError,
   ServiceUnavailableError,
+  UnauthorizedError,
 } from '../core/errors.js';
 import type { Middleware } from '../core/middleware.js';
 import type { UpstreamSelector } from '../core/registry.js';
 import type { Router } from '../core/router.js';
 import type { UpstreamTransport } from '../proxy/httpProxy.js';
+import { authenticateRequest, authorizeIdentity } from '../security/auth.js';
 import type { Logger } from '../utils/logger.js';
 
 /** Sets correlation headers early so even short-circuited/error responses include them. */
@@ -42,6 +45,7 @@ export function requestLoggerMiddleware(logger: Logger): Middleware {
           durationMs: Number(ctx.elapsedMs().toFixed(2)),
           service: ctx.upstream?.serviceName,
           instanceId: ctx.upstream?.id,
+          subject: ctx.identity?.subject,
           shortCircuited: ctx.shortCircuited,
           aborted: ctx.abortController.signal.aborted,
         };
@@ -87,6 +91,9 @@ export function errorHandlerMiddleware(logger: Logger): Middleware {
         if (err instanceof MethodNotAllowedError && err.allowedMethods.length > 0) {
           headers.Allow = err.allowedMethods.join(', ');
         }
+        if (err instanceof UnauthorizedError) {
+          headers['WWW-Authenticate'] = 'Bearer, ApiKey';
+        }
 
         ctx.res.writeHead(statusCode, headers);
         ctx.res.end(JSON.stringify({
@@ -111,13 +118,29 @@ export function routeResolverMiddleware(router: Router, selector: UpstreamSelect
   };
 }
 
+/** Authenticates (JWT/API Key) and authorizes (RBAC roles & scopes) when route auth is enabled. */
+export function authMiddleware(getConfig: () => GatewayConfig): Middleware {
+  return {
+    name: 'auth',
+    async handle(ctx, next) {
+      const policy = ctx.route?.config.auth;
+      if (policy?.required) {
+        const identity = authenticateRequest(ctx.req.headers, policy, getConfig().security);
+        authorizeIdentity(identity, policy);
+        ctx.identity = identity;
+      }
+      await next();
+    },
+  };
+}
+
 /** Enforces per-route, per-service, or global deadlines via AbortController. */
-export function timeoutMiddleware(defaultTimeoutMs: number, selector: UpstreamSelector): Middleware {
+export function timeoutMiddleware(getConfig: () => GatewayConfig, selector: UpstreamSelector): Middleware {
   return {
     name: 'timeout',
     async handle(ctx, next) {
       const serviceTimeout = ctx.route ? selector.getService(ctx.route.config.service)?.timeoutMs : undefined;
-      const timeoutMs = ctx.route?.config.timeoutMs ?? serviceTimeout ?? defaultTimeoutMs;
+      const timeoutMs = ctx.route?.config.timeoutMs ?? serviceTimeout ?? getConfig().server.requestTimeoutMs;
       const timer = setTimeout(() => {
         if (!ctx.abortController.signal.aborted) {
           ctx.abortController.abort(new GatewayTimeoutError(`Request exceeded ${timeoutMs}ms timeout`, { timeoutMs }));
@@ -135,7 +158,11 @@ export function timeoutMiddleware(defaultTimeoutMs: number, selector: UpstreamSe
 }
 
 /** Terminal middleware forwarding the request to the resolved upstream via UpstreamTransport. */
-export function proxyHandlerMiddleware(transport: UpstreamTransport, selector: UpstreamSelector): Middleware {
+export function proxyHandlerMiddleware(
+  transport: UpstreamTransport,
+  selector: UpstreamSelector,
+  getConfig: () => GatewayConfig
+): Middleware {
   return {
     name: 'proxyHandler',
     async handle(ctx) {
@@ -147,6 +174,7 @@ export function proxyHandlerMiddleware(transport: UpstreamTransport, selector: U
         target: ctx.upstream,
         upstreamPath: ctx.upstreamPath,
         preserveHostHeader: ctx.route.config.preserveHostHeader ?? service?.preserveHostHeader ?? false,
+        connectTimeoutMs: service?.connectTimeoutMs ?? getConfig().server.connectTimeoutMs,
         connectionPool: service?.connectionPool,
       });
     },

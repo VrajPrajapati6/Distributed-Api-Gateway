@@ -1,46 +1,465 @@
-# API Infrastructure — Gateway Core Engine (Phase 1)
+# API Infrastructure — Part 1: Gateway Core Engine
 
-A centralized, modular API Gateway and HTTP/1.1 Reverse Proxy built from first principles on Node.js (`node:http` / `node:https`) and strict TypeScript.
+A centralized, modular **API Gateway and HTTP/1.1 Reverse Proxy** built from first principles using **Node.js (`node:http`, `node:https`, `node:crypto`)** and **strict TypeScript** with **zero runtime third-party dependencies**.
 
 ---
 
-## Architecture & Request Flow
+## A. Project Introduction
+
+### What Is API Infrastructure?
+Modern distributed backends split functionality across independent services (Users, Orders, Payments, Inventory, Notifications). Letting web, mobile, and third-party clients call each backend directly creates tight coupling, duplicated cross-cutting logic (authentication, timeouts, correlation IDs, error formatting), and exposed internal topology.
+
+**API Infrastructure** acts as the single centralized checkpoint between external clients and internal backend services. Every inbound HTTP request enters the gateway, passes through an ordered processing pipeline, is authenticated/authorized and routed, and is forwarded over pooled persistent TCP connections to the target upstream service.
+
+### What Part 1 Implements
+Part 1 establishes the **Gateway Core Engine** across seven foundational engineering areas:
+1. **Gateway Architecture & Reverse Proxy** — Single centralized HTTP entry point isolating clients from backend services.
+2. **HTTP Protocol & Request Lifecycle** — Full HTTP method support (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, etc.), streaming request/response bodies, chunked transfer encoding, RFC hop-by-hop header stripping, `X-Forwarded-*` / `Via` propagation, and persistent keep-alive connections.
+3. **Middleware Pipeline** — Onion-style async pipeline (`PipelineEngine`) supporting deterministic ordering, `RequestContext` propagation, short-circuiting, double-`next()` protection, and centralized error handling.
+4. **Routing Engine & Service Discovery** — Deterministic matching for exact routes, `:param` dynamic segments, boundary-safe prefixes, and `*` wildcards, plus runtime route/service registration (`Router`, `StaticServiceRegistry`).
+5. **Backend Communication & Connection Management** — Per-service `http.Agent` / `https.Agent` connection pools (`AgentPool`) and streaming proxy transport (`HttpProxyClient`).
+6. **Security & Configuration Management** — Native HS256 JWT verification, constant-time API key authentication, per-route RBAC (roles & scopes), environment variable overrides, fail-fast config validation, and atomic runtime `reloadConfig()`.
+7. **Concurrency, Timeouts & Resource Management** — Non-blocking asynchronous I/O, backpressure via `stream.pipe`, `AbortController` disconnect/timeout propagation, connection timeouts (`connectTimeoutMs`), isolated per-request error boundaries, and graceful connection draining on shutdown.
+
+### Scope & Limitations (Intentional Boundaries)
+Part 1 intentionally **does not** implement later-phase features (deferred to Parts 2–5):
+- No Rate Limiting (Token Bucket / Sliding Window) or Multi-Tenant Deficit Round Robin scheduling (Part 2).
+- No Load Balancing algorithms beyond first-healthy selection in `StaticServiceRegistry` (Part 2).
+- No In-Memory LRU Cache, Single-Flight coalescing, or Circuit Breaker state machines (Part 3).
+- No Redis, PostgreSQL, or multi-gateway distributed coordination (Part 4).
+- No Prometheus/Grafana/OpenTelemetry exporters or Docker deployment (Part 5).
+
+---
+
+## B. Complete Architecture
+
+```mermaid
+flowchart TD
+    Client["Client Applications (Browser / Mobile / API Consumers)"] --> Server["GatewayServer (node:http)"]
+    Server --> Pipeline["PipelineEngine (Onion Async Middleware)"]
+
+    subgraph PipelineStages["Ordered Pipeline Execution"]
+        direction TB
+        MW1["1. requestContextMiddleware"]
+        MW2["2. requestLoggerMiddleware"]
+        MW3["3. errorHandlerMiddleware"]
+        MW4["4. gatewayHealth (/_gateway/health)"]
+        MW5["5. routeResolverMiddleware"]
+        MW6["6. authMiddleware (JWT / API Key / RBAC)"]
+        MW7["7. timeoutMiddleware (AbortController)"]
+        MW8["8. [Optional routeStageMiddlewares]"]
+        MW9["9. proxyHandlerMiddleware"]
+        MW1 --> MW2 --> MW3 --> MW4 --> MW5 --> MW6 --> MW7 --> MW8 --> MW9
+    end
+
+    MW5 --> Router["Router (Exact / :param / Prefix / Wildcard)"]
+    MW5 --> Registry["StaticServiceRegistry (UpstreamSelector)"]
+    MW6 --> Auth["Security Module (verifyJwt / verifyApiKey / authorizeIdentity)"]
+    MW9 --> Transport["HttpProxyClient (UpstreamTransport)"]
+    Transport --> Pool["AgentPool (Keep-Alive HTTP/HTTPS Pools)"]
+
+    Pool --> S1["User Service (:4001)"]
+    Pool --> S2["Order Service (:4002)"]
+    Pool --> S3["Payment Service (:4003)"]
+    Pool --> S4["Inventory Service (:4004)"]
+    Pool --> S5["Notification Service (:4005)"]
+```
+
+### Component Relationships
+- **`GatewayServer`** owns the `node:http` server, `PipelineEngine`, `Router`, `StaticServiceRegistry`, `AgentPool`, and `HttpProxyClient`. It coordinates startup, request dispatch, runtime `reloadConfig()`, and graceful shutdown.
+- **`PipelineEngine`** executes middlewares as an onion stack around the terminal `proxyHandlerMiddleware`.
+- **`Router` & `StaticServiceRegistry`** resolve a request's `MatchedRoute` (including rewritten `upstreamPath` and dynamic `params`) and target `UpstreamInstance`.
+- **`src/security/auth.ts`** verifies credentials and enforces least-privilege RBAC policies before any upstream socket is allocated.
+- **`HttpProxyClient` + `AgentPool`** handle low-level HTTP forwarding, header transformation, streaming, connect/request timeouts, and socket reuse.
+
+---
+
+## C. Complete Request Lifecycle
+
+When an HTTP request arrives at `GatewayServer`, it flows through the following exact sequence:
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Client
+    participant GS as GatewayServer
+    participant P as PipelineEngine
+    participant R as Router & Registry
+    participant A as Auth & RBAC
+    participant T as Timeout
+    participant HP as HttpProxyClient
+    participant B as Backend Service
+
+    C->>GS: HTTP Request (e.g. POST /api/orders)
+    GS->>GS: createRequestContext(req, res) + bind disconnect AbortController
+    GS->>P: pipeline.execute(ctx)
+    P->>P: 1. requestContext: set X-Request-Id & X-Trace-Id on res
+    P->>P: 2. requestLogger: enter try/finally wrapper
+    P->>P: 3. errorHandler: enter try/catch boundary
+    alt GET /_gateway/health
+        P-->>C: 200 JSON health + pool stats (short-circuit)
+    else Normal API Route
+        P->>R: 5. routeResolver: router.match() + registry.selectInstance()
+        R-->>P: ctx.route, ctx.upstreamPath, ctx.upstream
+        P->>A: 6. auth: verify JWT/API Key + check roles/scopes
+        alt Auth fails
+            A-->>P: throw UnauthorizedError (401) / ForbiddenError (403)
+            P-->>C: errorHandler formats JSON error + WWW-Authenticate
+        else Auth passes (or route is public)
+            P->>T: 7. timeout: arm deadline timer on ctx.abortController
+            P->>HP: 8. proxyHandler -> HttpProxyClient.forward(ctx, opts)
+            HP->>HP: buildUpstreamHeaders (strip hop-by-hop, add X-Forwarded-*, X-Auth-*)
+            HP->>B: Reuse pooled keep-alive socket + stream req body
+            B-->>HP: Upstream status, headers, response stream
+            HP->>HP: buildDownstreamHeaders (strip hop-by-hop, keep correlation IDs)
+            HP-->>C: writeHead + stream proxyRes directly to res
+            T-->>P: finally: clearTimeout(timer)
+            P-->>P: 2. requestLogger finally: emit structured JSON log with status & durationMs
+        end
+    end
+```
+
+### Why This Exact Middleware Order Matters
+1. **`requestContext` runs first** so `X-Request-Id` and `X-Trace-Id` are attached to `res` before any downstream stage can short-circuit or fail.
+2. **`requestLogger` wraps `errorHandler`** (outermost `try/finally` around `errorHandler`'s `try/catch`). When `routeResolver`, `auth`, or `HttpProxyClient` throws a `404`, `401`, `403`, `502`, or `504`, `errorHandler` writes the HTTP response cleanly and returns; `requestLogger`'s `finally` block then observes the **true final `res.statusCode`**.
+3. **`routeResolver` runs before `auth` and `timeout`** because both authorization policies (`route.config.auth`) and deadlines (`route.config.timeoutMs`) are route-specific.
+4. **`auth` runs before `timeout` and `proxyHandler`** so unauthenticated or unauthorized requests fail fast (`401`/`403`) without opening upstream sockets.
+
+---
+
+## D. Detailed Explanation of Every Important Module and File
+
+### Entry & Configuration
+- **[`src/index.ts`](file:///d:/API-Infra/src/index.ts)**
+  - **Responsibility:** Process entry point and OS signal handling.
+  - **What it does:** Resolves `GATEWAY_CONFIG` (defaulting to `config/routes.json`), loads and validates config with environment overrides, starts `GatewayServer`, and binds `SIGINT`/`SIGTERM` to `gateway.stop()`.
+  - **Interacts with:** `src/config/loader.ts`, `src/core/server.ts`.
+  - **Why it exists:** Isolates process/CLI concerns from reusable library code (`GatewayServer` can be instantiated directly in tests without starting a CLI process).
+  - **CS / Design Concept:** Separation of Concerns / Graceful Process Lifecycle.
+
+- **[`src/config/types.ts`](file:///d:/API-Infra/src/config/types.ts)** & **[`src/config/loader.ts`](file:///d:/API-Infra/src/config/loader.ts)**
+  - **Responsibility:** Schema definition, environment variable overlay, and fail-fast validation.
+  - **What it does:** Defines `GatewayConfig`, `ServerConfig`, `SecurityConfig`, `ServiceConfig`, and `RouteConfig`. `applyEnvOverrides()` overlays `GATEWAY_*` environment variables, and `validateGatewayConfig()` rejects invalid ports, non-positive timeouts, duplicate route IDs, missing services, or malformed URLs before startup or reload.
+  - **Interacts with:** `src/index.ts`, `src/core/server.ts`.
+  - **Why it exists:** Prevents invalid configuration from causing runtime crashes halfway through serving traffic.
+  - **CS / Design Concept:** Fail-Fast Configuration Validation & Twelve-Factor Environment Config.
+
+### Core Engine (`src/core/`)
+- **[`src/core/server.ts`](file:///d:/API-Infra/src/core/server.ts)**
+  - **Responsibility:** Top-level HTTP server orchestration and runtime config replacement.
+  - **What it does:** Configures `node:http` server timeouts (`keepAliveTimeout`, `headersTimeout`, `requestTimeout`), handles `clientError` (`400 Bad Request`), tracks in-flight requests in `activeRequests: Set<Promise<void>>`, wires the default `PipelineEngine`, serves `/_gateway/health`, exposes atomic `reloadConfig()`, and drains active requests on `stop()`.
+  - **Interacts with:** `PipelineEngine`, `Router`, `StaticServiceRegistry`, `AgentPool`, `HttpProxyClient`, `src/middleware/core.ts`.
+  - **Why it exists:** Centralizes server lifecycle without mixing HTTP parsing or business routing logic into one monolith.
+  - **CS / Design Concept:** Facade / Dependency Injection / Graceful Shutdown & Connection Draining.
+
+- **[`src/core/context.ts`](file:///d:/API-Infra/src/core/context.ts)**
+  - **Responsibility:** Per-request state container and disconnect lifecycle propagation.
+  - **What it does:** Captures monotonic `process.hrtime.bigint()` start time (`elapsedMs()`), parses URL/method safely (`400` on invalid URL/Host), extracts client IP, sanitizes incoming `X-Request-Id`/`X-Trace-Id` (preventing header injection), and creates an `AbortController` wired to `req.on('aborted')` and `res.on('close')`.
+  - **Interacts with:** Every middleware and `HttpProxyClient`.
+  - **Why it exists:** Avoids passing `(req, res, extra...)` across layers and guarantees client disconnects abort upstream calls immediately.
+  - **CS / Design Concept:** Context Object Pattern & Cooperative Cancellation (`AbortController`).
+
+- **[`src/core/errors.ts`](file:///d:/API-Infra/src/core/errors.ts)**
+  - **Responsibility:** Typed HTTP error taxonomy.
+  - **What it does:** Defines `GatewayError` (`statusCode`, `code`, `expose`, `details`) and explicit subclasses (`BadRequestError` 400, `UnauthorizedError` 401, `ForbiddenError` 403, `RouteNotFoundError` 404, `MethodNotAllowedError` 405, `ClientAbortedError` 499, `BadGatewayError` 502, `ServiceUnavailableError` 503, `GatewayTimeoutError` 504).
+  - **Interacts with:** `Router`, `StaticServiceRegistry`, `src/security/auth.ts`, `HttpProxyClient`, `errorHandlerMiddleware`.
+  - **Why it exists:** Decouples error throwing in deep components from HTTP JSON formatting and hides internal 500 details when `expose === false`.
+  - **CS / Design Concept:** Typed Error Hierarchy & Error Boundary Pattern.
+
+- **[`src/core/middleware.ts`](file:///d:/API-Infra/src/core/middleware.ts)**
+  - **Responsibility:** Composable async request-processing pipeline.
+  - **What it does:** `PipelineEngine` registers global middlewares (`use()`), merges optional route-level and terminal handlers, dispatches recursively via `next()`, marks `ctx.shortCircuited = true` when a stage stops early, and throws if a middleware calls `next()` twice.
+  - **Interacts with:** `GatewayServer`, `src/middleware/core.ts`.
+  - **Why it exists:** Keeps cross-cutting stages modular, ordered, and extensible for future Phase 2/3 plugins (rate limiting, caching).
+  - **CS / Design Concept:** Chain of Responsibility / Onion Middleware Composition.
+
+- **[`src/core/router.ts`](file:///d:/API-Infra/src/core/router.ts)**
+  - **Responsibility:** Route registration, specificity ranking, path matching, and path rewriting.
+  - **What it does:** Compiles routes into `exact`, `param` (`:id`), `prefix`, and `wildcard` (`*`) entries sorted by priority; matches method + path; extracts decoded dynamic parameters; throws `404` or `405` (with allowed methods); and rewrites paths (`stripPrefix` + `rewritePrefix`) while preserving query strings.
+  - **Interacts with:** `GatewayServer`, `routeResolverMiddleware`.
+  - **Why it exists:** Provides deterministic, order-independent routing with segment-boundary safety.
+  - **CS / Design Concept:** Deterministic Rule Ranking & Prefix/Segment Pattern Matching.
+
+- **[`src/core/registry.ts`](file:///d:/API-Infra/src/core/registry.ts)**
+  - **Responsibility:** Service catalog and upstream instance selection seam.
+  - **What it does:** Defines `UpstreamSelector` and implements `StaticServiceRegistry` with `registerService`, `deregisterService`, `replaceServices`, `setInstanceHealth`, and `selectInstance` (returns first healthy instance or throws `503 ServiceUnavailableError`).
+  - **Interacts with:** `GatewayServer`, `routeResolverMiddleware`, `timeoutMiddleware`, `proxyHandlerMiddleware`.
+  - **Why it exists:** Decouples service resolution from load balancing so Phase 2 algorithms (Round Robin, Least Connections, P2C) can replace `StaticServiceRegistry` behind `UpstreamSelector`.
+  - **CS / Design Concept:** Strategy Pattern / Dependency Inversion Principle.
+
+### Security, Middleware, Proxy & Utilities
+- **[`src/security/auth.ts`](file:///d:/API-Infra/src/security/auth.ts)**
+  - **Responsibility:** Authentication (JWT + API Keys) and RBAC authorization.
+  - **What it does:** Verifies HS256 JWT signatures via `node:crypto` `createHmac` + `timingSafeEqual` and validates `exp`, `nbf`, `iss`, `aud`, and `sub`; validates API keys via SHA-256 + `timingSafeEqual` and `expiresAt`; enforces route `roles` and `scopes`.
+  - **Interacts with:** `authMiddleware` in `src/middleware/core.ts`.
+  - **Why it exists:** Enforces perimeter security at the gateway without external JWT packages or timing side-channel vulnerabilities.
+  - **CS / Design Concept:** Constant-Time Cryptographic Verification & Role-Based Access Control (Least Privilege).
+
+- **[`src/middleware/core.ts`](file:///d:/API-Infra/src/middleware/core.ts)**
+  - **Responsibility:** Foundational Part 1 middleware implementations.
+  - **What it does:** Exports `requestContextMiddleware`, `requestLoggerMiddleware`, `errorHandlerMiddleware`, `routeResolverMiddleware`, `authMiddleware`, `timeoutMiddleware`, and `proxyHandlerMiddleware`.
+  - **Interacts with:** `PipelineEngine`, `GatewayServer`.
+  - **Why it exists:** Keeps all core pipeline stages concise and inspectable in one module.
+  - **CS / Design Concept:** Single-Responsibility Pipeline Stages & Separation of Concerns.
+
+- **[`src/proxy/headers.ts`](file:///d:/API-Infra/src/proxy/headers.ts)**
+  - **Responsibility:** RFC-compliant HTTP header sanitization and proxy metadata injection.
+  - **What it does:** Strips standard hop-by-hop headers (`connection`, `keep-alive`, `transfer-encoding`, `te`, etc.) plus headers nominated in `Connection`, injects `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `Via`, `X-Request-Id`, `X-Trace-Id`, rewrites/preserves `Host`, and replaces gateway credentials (`x-api-key`) with verified `X-Auth-Subject` / `X-Auth-Roles` / `X-Auth-Scheme`.
+  - **Interacts with:** `HttpProxyClient`.
+  - **Why it exists:** Prevents corrupting persistent hop-by-hop connections and avoids leaking raw client API keys to downstream backends.
+  - **CS / Design Concept:** Protocol Normalization & Least-Privilege Credential Isolation.
+
+- **[`src/proxy/agentPool.ts`](file:///d:/API-Infra/src/proxy/agentPool.ts)**
+  - **Responsibility:** Persistent TCP/TLS socket pool per upstream service and authority.
+  - **What it does:** Lazily creates and caches `http.Agent` / `https.Agent` instances with `keepAlive: true`, `maxSockets`, `maxFreeSockets`, and `scheduling: 'lifo'`; exposes `getStats()` and `destroyAll()`.
+  - **Interacts with:** `HttpProxyClient`, `GatewayServer`.
+  - **Why it exists:** Reuses established TCP connections across requests to eliminate per-request handshake latency and ephemeral port exhaustion.
+  - **CS / Design Concept:** Resource / Connection Pooling & LIFO Cache Locality.
+
+- **[`src/proxy/httpProxy.ts`](file:///d:/API-Infra/src/proxy/httpProxy.ts)**
+  - **Responsibility:** Streaming HTTP/HTTPS reverse proxy transport (`UpstreamTransport`).
+  - **What it does:** Streams `ctx.req -> proxyReq` and `proxyRes -> ctx.res` with backpressure, enforces `connectTimeoutMs` on new TCP sockets, tears down upstream/downstream streams on abort/error, and maps network failures to `502` / `504` / `499`.
+  - **Interacts with:** `proxyHandlerMiddleware`, `AgentPool`, `headers.ts`.
+  - **Why it exists:** Isolates upstream network transport behind `UpstreamTransport` so Phase 3 circuit breakers/retries can wrap it via the Decorator pattern.
+  - **CS / Design Concept:** Non-Blocking Stream I/O, Backpressure, & Transport Abstraction.
+
+- **[`src/utils/logger.ts`](file:///d:/API-Infra/src/utils/logger.ts)**
+  - **Responsibility:** Structured JSON logging.
+  - **What it does:** Emits level-filtered single-line JSON logs to `stdout`/`stderr` with safe serialization for `Error` and `bigint` values.
+  - **Interacts with:** `GatewayServer`, `requestLoggerMiddleware`, `errorHandlerMiddleware`.
+  - **Why it exists:** Enables machine-parseable log correlation (`requestId`, `traceId`, `durationMs`) without external logger dependencies.
+
+### Supporting Services (`services/`)
+- **[`services/shared/createServiceServer.ts`](file:///d:/API-Infra/services/shared/createServiceServer.ts)**, **[`services/userService.ts`](file:///d:/API-Infra/services/userService.ts)**, **[`services/orderService.ts`](file:///d:/API-Infra/services/orderService.ts)**, **[`services/paymentService.ts`](file:///d:/API-Infra/services/paymentService.ts)**, **[`services/inventoryService.ts`](file:///d:/API-Infra/services/inventoryService.ts)**, **[`services/notificationService.ts`](file:///d:/API-Infra/services/notificationService.ts)**, **[`services/startAll.ts`](file:///d:/API-Infra/services/startAll.ts)**
+  - **Responsibility:** Five lightweight `node:http` test backends (`:4001`–`:4005`) demonstrating CRUD methods, chunked streaming, auth identity forwarding, artificial slowness, and HTTP `500` faults.
+
+---
+
+## E. Important Internal Methods and Engineering Mechanisms
+
+### 1. Routing Engine (`src/core/router.ts`)
+- **Structure & Registration:** Routes are stored in a compiled, pre-sorted array `CompiledRoute[]`. `registerRoute()`, `unregisterRoute()`, and `replaceRoutes()` recompile and re-sort deterministically so registration order never causes accidental shadowing.
+- **Route Classification & Priority (`compileRoute` & `compareRoutes`):**
+  1. `exact` (rank 4) — `config.exact === true` without wildcards/params (e.g., `/api/users/health`).
+  2. `param` (rank 3) — contains `:param` segments (e.g., `/api/users/:id`).
+  3. `prefix` (rank 2) — standard path prefix (e.g., `/api/users`).
+  4. `wildcard` (rank 1) — contains `*` segments (e.g., `/api/files/*`).
+  Ties within the same kind break by `staticSegments` count descending, then segment count, then prefix character length.
+- **Matching (`match` & `matchRoute`):**
+  - Prefix routes enforce segment boundaries: `/api/users` matches `/api/users` and `/api/users/101`, **not** `/api/users-admin`.
+  - Parameterized segments decode URI components into `matched.params`.
+  - Trailing `*` matches 0+ remaining segments; mid-path `*` matches one segment.
+  - All path-matching candidates are collected first: if at least one matches the path and allows `ctx.method`, it wins; if path matches exist but none permit `ctx.method`, `MethodNotAllowedError` (`405`) is thrown with the sorted union of allowed methods (`Allow` header); if no path matches, `RouteNotFoundError` (`404`) is thrown.
+- **Trade-off:** Linear scan over sorted compiled routes vs. Radix Trie. For tens to a few hundred gateway routes, a pre-sorted array scan is microseconds, trivial to audit, and effortlessly supports runtime updates; a Radix Trie can drop into `Router` later if route counts reach thousands.
+
+### 2. Middleware Pipeline (`src/core/middleware.ts`)
+- **Registration & Execution (`PipelineEngine.execute`):** Builds an immutable per-request stack `[...globalMiddlewares, ...routeMiddlewares, terminal]`. Recursive `dispatch(index)` passes a single-use `next` callback into `current.handle(ctx, next)`.
+- **Double-`next()` Guard:** Tracks `lastIndex`; invoking `next()` twice within one stage throws immediately rather than corrupting control flow.
+- **Short-Circuiting & Error Propagation:** Returning without calling `next()` sets `ctx.shortCircuited = true` and unwinds all outer `finally` blocks cleanly (so `requestLoggerMiddleware` still logs the request). Any rejected promise or thrown error bubbles up to `errorHandlerMiddleware`.
+
+### 3. Reverse Proxy & Connection Pooling (`src/proxy/`)
+- **Forwarding (`HttpProxyClient.forward`):** Selects `http.request` or `https.request`, retrieves a keep-alive `Agent` from `AgentPool` keyed by `${protocol}:${serviceName}:${host}`, and pipes `ctx.req -> proxyReq` and `proxyRes -> ctx.res`.
+- **Header Hygiene (`copyEndToEndHeaders`):** Strips RFC hop-by-hop headers plus any header listed in `Connection` so Node's HTTP layer manages per-hop `Connection` and `Transfer-Encoding` cleanly.
+- **Failure Isolation:**
+  - Before `headersSent`: `ECONNREFUSED` / `ENOTFOUND` / `ECONNRESET` map to `502 BadGatewayError`; connect/request deadlines map to `504 GatewayTimeoutError`; client disconnects map to `499 ClientAbortedError`.
+  - After `headersSent`: mid-stream upstream errors or aborts destroy `ctx.res` immediately so the client never hangs waiting for truncated chunks.
+
+### 4. Authentication & RBAC (`src/security/auth.ts`)
+- **JWT (`verifyJwt`):** Splits `header.payload.signature`, verifies `header.alg === 'HS256'`, computes HMAC-SHA256 with `config.secret`, compares signatures with `crypto.timingSafeEqual` (preventing timing attacks), and validates `exp`, optional `nbf`, `iss`, `aud`, and `sub`.
+- **API Keys (`verifyApiKey`):** Hashes both the presented key and each configured key with SHA-256 before `timingSafeEqual` so buffer lengths are always 32 bytes (avoiding length leaks), then checks `expiresAt`.
+- **RBAC (`authorizeIdentity`):** Separates **401 Unauthorized** (authentication failure) from **403 Forbidden** (authenticated subject lacks required `roles` or `scopes`), then propagates `X-Auth-Subject`, `X-Auth-Roles`, and `X-Auth-Scheme` downstream while stripping `x-api-key`.
+
+### 5. Configuration & Safe Runtime Reload (`src/config/loader.ts`, `src/core/server.ts`)
+- `applyEnvOverrides()` overlays `GATEWAY_*` environment variables on top of `config/routes.json`.
+- `GatewayServer.reloadConfig(nextInput)` validates the entire candidate configuration *before* mutating live state. If validation fails, the existing `Router`, `StaticServiceRegistry`, `ServerConfig`, and `SecurityConfig` remain completely untouched.
+
+### 6. Concurrency, Timeouts & Graceful Shutdown
+- Node.js handles concurrent connections asynchronously on the event loop without thread-per-request overhead, while `AgentPool.maxSockets` bounds concurrent outbound sockets per service.
+- **Two-tier Timeouts:** `connectTimeoutMs` caps TCP handshake duration on `socket` before `'connect'`; `timeoutMiddleware` caps end-to-end request duration via `ctx.abortController`.
+- **Graceful Shutdown (`GatewayServer.stop`):** Stops accepting new connections (`server.close()`), rejects new requests arriving during shutdown with `503`, awaits `activeRequests` up to `shutdownTimeoutMs`, then destroys idle/pooled upstream sockets cleanly.
+
+---
+
+## F. CS Fundamentals and System Design Mapping
+
+| Concept | Where It Is Used | Why It Is Used |
+|---|---|---|
+| **HashMap (`Map` / `Set`)** | `StaticServiceRegistry`, `AgentPool`, `activeRequests` | $O(1)$ lookup for services, pooled agents, and active request tracking |
+| **Deterministic Specificity Sorting** | `Router` (`compileRoute` / `compareRoutes`) | Guarantees `exact > :param > prefix > wildcard` regardless of config order |
+| **Chain of Responsibility (Onion)** | `PipelineEngine` (`src/core/middleware.ts`) | Composable pre/post request hooks, short-circuiting, and error boundaries |
+| **Dependency Injection / Strategy** | `UpstreamSelector`, `UpstreamTransport`, `Logger` | Decouples routing/proxy from future load balancers, circuit breakers, and sinks |
+| **Non-Blocking Stream I/O & Backpressure** | `HttpProxyClient` (`ctx.req.pipe(proxyReq)`, `res.pipe(ctx.res)`) | Constant memory streaming across large payloads without buffering |
+| **Connection Pooling (LIFO)** | `AgentPool` (`http.Agent` with `keepAlive: true`) | Eliminates repeated TCP handshakes and avoids ephemeral port exhaustion |
+| **Cooperative Cancellation** | `RequestContext.abortController` + `timeoutMiddleware` | Immediately aborts upstream sockets when client disconnects or deadline expires |
+| **Constant-Time Comparison** | `verifyJwt`, `verifyApiKey` (`timingSafeEqual` + SHA-256) | Prevents cryptographic timing side-channel leaks |
+| **Atomic Config Swap** | `GatewayServer.reloadConfig()` | Validates candidate config before mutating live routing/registry state |
+
+---
+
+## G. Technology Stack
+
+- **Runtime:** Node.js (`>=20.0.0`, verified on Node `v24.18.0`) using native `node:http`, `node:https`, `node:crypto`, `node:fs/promises`, `node:net`, `node:url`.
+- **Language:** TypeScript (`5.7.2`, strict mode with `noUncheckedIndexedAccess`, `NodeNext` ESM).
+- **Runtime Dependencies:** **None** (zero external web frameworks or proxy packages).
+- **Dev & Test Tooling:** `tsx` (`^4.19.2`), `vitest` (`^2.1.8`), `@types/node` (`^22.10.2`).
+
+---
+
+## H. Complete Project Structure
 
 ```text
-Client -> GatewayServer -> PipelineEngine
-  ├── requestContext   (assigns/propagates X-Request-Id & X-Trace-Id, binds AbortController)
-  ├── requestLogger    (outermost completion logger: status, durationMs, service)
-  ├── errorHandler     (centralized GatewayError -> JSON error boundary)
-  ├── gatewayHealth    (GET /_gateway/health)
-  ├── routeResolver    (longest-prefix/exact Router + UpstreamSelector)
-  ├── timeout          (per-route / per-service deadline via AbortController)
-  └── proxyHandler     (HttpProxyClient + keep-alive AgentPool -> backend services :4001-:4005)
+API-Infra/
+├── config/
+│   └── routes.json                     # Default server, security, service, and route configuration
+├── services/
+│   ├── shared/
+│   │   └── createServiceServer.ts      # Reusable lightweight node:http test service harness
+│   ├── userService.ts                  # Port 4001: /users CRUD endpoints
+│   ├── orderService.ts                 # Port 4002: /orders + /orders/slow + auth echo
+│   ├── paymentService.ts               # Port 4003: /payments/charge, /fail (500), /slow
+│   ├── inventoryService.ts             # Port 4004: /inventory/:sku, /reserve, /stream (chunked)
+│   ├── notificationService.ts          # Port 4005: /notifications GET/POST
+│   └── startAll.ts                     # Starts all 5 lightweight backend services
+├── src/
+│   ├── config/
+│   │   ├── loader.ts                   # JSON loading, env overrides, fail-fast validation
+│   │   └── types.ts                    # Config TypeScript interfaces
+│   ├── core/
+│   │   ├── context.ts                  # RequestContext, correlation IDs, disconnect AbortController
+│   │   ├── errors.ts                   # GatewayError hierarchy (400..504)
+│   │   ├── middleware.ts               # Onion PipelineEngine + double-next guard
+│   │   ├── registry.ts                 # UpstreamSelector + StaticServiceRegistry
+│   │   ├── router.ts                   # Exact/:param/prefix/wildcard Router + path rewriting
+│   │   └── server.ts                   # GatewayServer lifecycle, reloadConfig(), shutdown draining
+│   ├── middleware/
+│   │   └── core.ts                     # Core pipeline middlewares (context, logger, error, route, auth, timeout, proxy)
+│   ├── proxy/
+│   │   ├── agentPool.ts                # Keep-alive HTTP/HTTPS connection pool
+│   │   ├── headers.ts                  # Hop-by-hop stripping, forwarding & auth identity headers
+│   │   └── httpProxy.ts                # Streaming HttpProxyClient + connect timeout + abort handling
+│   ├── security/
+│   │   └── auth.ts                     # HS256 JWT verifier, SHA-256 API key verifier, RBAC
+│   ├── utils/
+│   │   └── logger.ts                   # Structured JSON logger
+│   └── index.ts                        # CLI entry point + SIGINT/SIGTERM shutdown
+└── tests/
+    ├── unit/
+    │   ├── auth.test.ts                # JWT, API key, expiration, and 401 vs 403 RBAC tests
+    │   ├── config.test.ts              # Env overrides, validation, and dynamic registry tests
+    │   ├── headers.test.ts             # Hop-by-hop stripping, Host, X-Forwarded-*, Via tests
+    │   ├── pipeline.test.ts            # Onion ordering, short-circuit, error propagation, double-next
+    │   └── router.test.ts              # Priority ranking, params, wildcards, 405, dynamic routes
+    └── integration/
+        ├── testHarness.ts              # Ephemeral-port gateway + 5-service test harness
+        ├── gateway.test.ts             # Health, CRUD methods across all 5 services, custom middleware
+        ├── security.test.ts            # Live 401/403/200 JWT & API key, param route, runtime reloadConfig
+        ├── streaming.test.ts           # Chunked response, 1 MB streaming body, client abort propagation
+        ├── failures.test.ts            # 404, 405, upstream 500, 504 timeout, 502 dead backend isolation
+        └── concurrency.test.ts         # 150 concurrent mixed-service requests + socket reuse check
 ```
 
 ---
 
-## Project Layout
+## I. Environment Configuration and Setup
 
-- `config/routes.json` — Default routes and backend services
-- `src/config/` — Typed config (`types.ts`) & validation (`loader.ts`)
-- `src/core/` — `context.ts`, `errors.ts`, `middleware.ts`, `router.ts`, `registry.ts`, `server.ts`
-- `src/middleware/core.ts` — Foundational pipeline middlewares
-- `src/proxy/` — `headers.ts`, `agentPool.ts`, `httpProxy.ts`
-- `src/utils/logger.ts` — Structured JSON logger
-- `services/` — 5 lightweight HTTP backend services (`user`, `order`, `payment`, `inventory`, `notification`)
-- `tests/` — Unit (`tests/unit/`) & real-socket integration tests (`tests/integration/`)
+### Prerequisites
+- **Node.js** `>= 20.0.0`
+- **npm**
 
----
-
-## Commands
-
+### Installation & Build
 ```bash
 npm install
 npm run typecheck
 npm run build
-npm test
-
-# Run locally (two terminals)
-npm run dev:services
-npm run dev:gateway
 ```
+
+### Supported Environment Variables
+| Variable | Purpose | Default (`config/routes.json`) |
+|---|---|---|
+| `GATEWAY_CONFIG` | Path to JSON config file | `config/routes.json` |
+| `GATEWAY_HOST` | Bind host | `127.0.0.1` |
+| `GATEWAY_PORT` | Bind port | `8080` |
+| `GATEWAY_LOG_LEVEL` | `debug`, `info`, `warn`, `error`, `silent` | `info` |
+| `GATEWAY_REQUEST_TIMEOUT_MS` | Global request deadline (ms) | `15000` |
+| `GATEWAY_CONNECT_TIMEOUT_MS` | TCP connect deadline (ms) | `3000` |
+| `GATEWAY_JWT_SECRET` | HS256 verification secret | `dev-gateway-secret-change-in-production` |
+| `GATEWAY_JWT_ISSUER` | Expected JWT `iss` claim | `api-infrastructure` |
+| `GATEWAY_JWT_AUDIENCE` | Expected JWT `aud` claim | *(unset)* |
+| `GATEWAY_API_KEYS` | JSON array or `key:subject:role1\|role2` CSV | Dev key `dev-service-key-1` |
+
+### Running Locally (Two Terminals)
+1. Start the five lightweight backend services (`:4001`–`:4005`):
+   ```bash
+   npm run dev:services
+   ```
+2. Start the API Gateway (`http://127.0.0.1:8080`):
+   ```bash
+   npm run dev:gateway
+   ```
+
+### Example API Requests
+```bash
+# Gateway health + connection pool stats
+curl http://127.0.0.1:8080/_gateway/health
+
+# Public route -> User Service (:4001)
+curl http://127.0.0.1:8080/api/users/101
+
+# Protected route without credentials -> 401 Unauthorized
+curl -i http://127.0.0.1:8080/api/orders
+
+# Protected route using configured dev API Key -> Order Service (:4002)
+curl -X POST http://127.0.0.1:8080/api/orders \
+  -H "X-API-Key: dev-service-key-1" \
+  -H "Content-Type: application/json" \
+  -d "{\"userId\":\"101\",\"total\":75}"
+
+# Protected route with RBAC role + scope -> Payment Service (:4003)
+curl -X POST http://127.0.0.1:8080/api/payments/charge \
+  -H "X-API-Key: dev-service-key-1" \
+  -H "Content-Type: application/json" \
+  -d "{\"orderId\":\"ord-1\",\"amount\":75}"
+```
+
+---
+
+## J. Testing and Validation
+
+### Commands
+```bash
+npm test                   # Run all unit and integration tests
+npx vitest run tests/unit  # Run unit tests only
+npx vitest run tests/integration  # Run real-HTTP integration tests only
+```
+
+### Verified Scenarios
+- **Unit Tests (5 files, 17 tests):**
+  - `router.test.ts`: Exact > `:param` > prefix > `*` wildcard specificity, boundary safety, `405` allowed methods, runtime registration/unregistration, path rewriting.
+  - `auth.test.ts`: HS256 JWT validation, `exp`/`iss`/`aud`, tampered signatures, SHA-256 API key validation + expiration, `401` vs `403` RBAC separation.
+  - `config.test.ts`: `GATEWAY_*` env overrides, validation, instance health toggle, deregistration.
+  - `headers.test.ts`: Standard + `Connection`-nominated hop-by-hop stripping, `Host` preservation, `X-Forwarded-*`, `Via`, correlation IDs.
+  - `pipeline.test.ts`: Onion execution order, short-circuiting with outer unwinding, error propagation, double-`next()` guard.
+- **Integration Tests (5 files, 16 real-socket HTTP tests):**
+  - `gateway.test.ts`: `/_gateway/health`, `GET`/`POST`/`PUT`/`PATCH`/`DELETE` across all 5 services, custom middleware short-circuiting.
+  - `security.test.ts`: Live `401`/`403`/`200` with JWT & API key, `X-Auth-Subject`/`X-Auth-Roles` propagation, parameterized `/api/users/:id`, invalid vs valid runtime `reloadConfig()`.
+  - `streaming.test.ts`: Chunked streaming responses, 1 MB payload round-trip without truncation, client abort cancelling upstream request.
+  - `failures.test.ts`: `404` route miss, `405` `Allow` header, upstream `500` passthrough, `504` timeout, `502` dead backend isolation while other routes stay healthy.
+  - `concurrency.test.ts`: 150 concurrent mixed-service requests with unique correlation IDs and verified `AgentPool` keep-alive socket reuse.
+
+### Known Limitations (Part 1)
+- JWT verification supports `HS256` symmetric secrets; asymmetric `RS256`/JWKS support is not included yet.
+- `StaticServiceRegistry` selects the first healthy instance; multi-instance distribution and active health probing arrive in Part 2.
+- Route configuration is loaded from JSON/env and reloaded in memory via `reloadConfig()`; persistent versioned storage belongs to Part 4 (PostgreSQL).
+
+---
+
+## K. Engineering Decisions and Trade-offs
+
+| Decision | Chosen Approach | Alternative Considered | Rationale & Trade-off |
+|---|---|---|---|
+| **HTTP & Proxy Core** | Direct `node:http` / `node:https` + `http.Agent` | Express + `http-proxy` | Full visibility and control over hop-by-hop headers, socket pools, backpressure, and abort signals; slightly more low-level stream wiring (~140 lines). |
+| **Middleware Model** | Onion async `(ctx, next) => Promise<void>` | Separate `pre` and `post` hook arrays | Single stage can wrap timing/logging/circuit-breaking in `try/finally` and short-circuit cleanly. |
+| **Payload Handling** | Direct stream piping (`req -> proxyReq`, `proxyRes -> res`) | Full body buffering in memory | Flat memory usage for large bodies and true chunked streaming; body inspection/caching in Part 3 will selectively tee eligible GET responses. |
+| **Auth Implementation** | Zero-dep `node:crypto` HS256 JWT + SHA-256 `timingSafeEqual` | `jsonwebtoken` + external middleware | Eliminates supply-chain bloat and teaches exact cryptographic verification mechanics; currently scoped to `HS256` and API keys. |
+| **Routing Data Structure** | Pre-sorted compiled route list | Radix Trie | Clear, tiny (~120 lines), supports `:param`, `*`, `exact`, `prefix`, and instant runtime `replaceRoutes()`; linear in route count (fast up to hundreds of routes). |
+| **Runtime Config Reload** | Atomic validate-then-swap `reloadConfig()` | Restart-only static config or premature DB | Enables zero-downtime config updates and version tracking without introducing PostgreSQL prematurely. |

@@ -4,37 +4,29 @@ import { Router, rewritePath } from '../../src/core/router.js';
 
 describe('Router', () => {
   const router = new Router([
-    {
-      id: 'users-general',
-      pathPrefix: '/api/users',
-      service: 'user-service',
-      stripPrefix: '/api',
-    },
-    {
-      id: 'users-exact-health',
-      pathPrefix: '/api/users/health',
-      exact: true,
-      methods: ['GET'],
-      service: 'user-service',
-      stripPrefix: '/api/users',
-    },
-    {
-      id: 'orders-read-only',
-      pathPrefix: '/api/orders',
-      methods: ['GET'],
-      service: 'order-service',
-      stripPrefix: '/api',
-    },
+    { id: 'users-general', pathPrefix: '/api/users', service: 'user-service', stripPrefix: '/api' },
+    { id: 'users-exact-health', pathPrefix: '/api/users/health', exact: true, methods: ['GET'], service: 'user-service', stripPrefix: '/api/users' },
+    { id: 'user-by-id', pathPrefix: '/api/users/:id', methods: ['GET'], service: 'user-service', stripPrefix: '/api' },
+    { id: 'files-wildcard', pathPrefix: '/api/files/*', service: 'inventory-service', stripPrefix: '/api' },
+    { id: 'orders-read-only', pathPrefix: '/api/orders', methods: ['GET'], service: 'order-service', stripPrefix: '/api' },
   ]);
 
-  it('selects longer prefix / exact matches regardless of registration order', () => {
+  it('ranks exact > param > prefix > wildcard deterministically', () => {
     const exactMatch = router.match('GET', '/api/users/health');
     expect(exactMatch.config.id).toBe('users-exact-health');
     expect(exactMatch.upstreamPath).toBe('/health');
 
-    const generalMatch = router.match('GET', '/api/users/101', '?include=roles');
-    expect(generalMatch.config.id).toBe('users-general');
-    expect(generalMatch.upstreamPath).toBe('/users/101?include=roles');
+    const paramMatch = router.match('GET', '/api/users/101', '?include=roles');
+    expect(paramMatch.config.id).toBe('user-by-id');
+    expect(paramMatch.params).toEqual({ id: '101' });
+    expect(paramMatch.upstreamPath).toBe('/users/101?include=roles');
+
+    const prefixFallback = router.match('POST', '/api/users');
+    expect(prefixFallback.config.id).toBe('users-general');
+
+    const wildcardMatch = router.match('GET', '/api/files/2026/invoice.pdf');
+    expect(wildcardMatch.config.id).toBe('files-wildcard');
+    expect(wildcardMatch.upstreamPath).toBe('/files/2026/invoice.pdf');
   });
 
   it('enforces path segment boundaries so /api/users does not match /api/users-admin', () => {
@@ -49,6 +41,14 @@ describe('Router', () => {
       expect(err).toBeInstanceOf(MethodNotAllowedError);
       expect((err as MethodNotAllowedError).allowedMethods).toEqual(['GET']);
     }
+  });
+
+  it('supports dynamic route registration and unregistration', () => {
+    const dynamic = new Router([]);
+    dynamic.registerRoute({ id: 'dyn', pathPrefix: '/api/items/:sku', service: 'inventory-service', stripPrefix: '/api' });
+    expect(dynamic.match('GET', '/api/items/sku-1').params).toEqual({ sku: 'sku-1' });
+    expect(dynamic.unregisterRoute('dyn')).toBe(true);
+    expect(() => dynamic.match('GET', '/api/items/sku-1')).toThrow(RouteNotFoundError);
   });
 
   it('rewrites paths cleanly with stripPrefix and rewritePrefix', () => {

@@ -45,6 +45,14 @@ export function buildUpstreamHeaders(
   headers['x-request-id'] = ctx.requestId;
   headers['x-trace-id'] = ctx.traceId;
   headers.via = appendHeader(incoming.via, `1.1 ${opts.viaLabel ?? 'api-gateway'}`);
+
+  // Strip gateway credentials and forward verified identity metadata instead (least privilege).
+  if (ctx.identity) {
+    delete headers['x-api-key'];
+    headers['x-auth-subject'] = ctx.identity.subject;
+    headers['x-auth-scheme'] = ctx.identity.scheme;
+    if (ctx.identity.roles.length > 0) headers['x-auth-roles'] = ctx.identity.roles.join(',');
+  }
   return headers;
 }
 

@@ -11,6 +11,7 @@ export interface ForwardOptions {
   target: UpstreamInstance;
   upstreamPath: string;
   preserveHostHeader: boolean;
+  connectTimeoutMs?: number;
   connectionPool?: ConnectionPoolConfig;
   viaLabel?: string;
 }
@@ -20,7 +21,7 @@ export interface UpstreamTransport {
   forward(ctx: RequestContext, options: ForwardOptions): Promise<void>;
 }
 
-/** Streaming HTTP/1.1 reverse proxy with pooled sockets, backpressure, and abort propagation. */
+/** Streaming HTTP/1.1 reverse proxy with pooled sockets, connect timeouts, backpressure, and abort propagation. */
 export class HttpProxyClient implements UpstreamTransport {
   constructor(private readonly agentPool: AgentPool) {}
 
@@ -36,10 +37,12 @@ export class HttpProxyClient implements UpstreamTransport {
     return new Promise<void>((resolve, reject) => {
       let settled = false;
       let upstreamRes: http.IncomingMessage | undefined;
+      let connectTimer: ReturnType<typeof setTimeout> | undefined;
 
       const settle = (err?: Error) => {
         if (settled) return;
         settled = true;
+        if (connectTimer) clearTimeout(connectTimer);
         signal.removeEventListener('abort', onAbort);
         ctx.req.off('error', onClientReqError);
         ctx.res.off('error', onClientResError);
@@ -60,6 +63,24 @@ export class HttpProxyClient implements UpstreamTransport {
         }),
         agent,
       });
+
+      if (opts.connectTimeoutMs && opts.connectTimeoutMs > 0) {
+        proxyReq.on('socket', (socket) => {
+          if (!socket.connecting) return;
+          connectTimer = setTimeout(() => {
+            const err = new GatewayTimeoutError(
+              `Connection to "${opts.target.serviceName}" timed out after ${opts.connectTimeoutMs}ms`,
+              { service: opts.target.serviceName, connectTimeoutMs: opts.connectTimeoutMs }
+            );
+            proxyReq.destroy(err);
+            settle(err);
+          }, opts.connectTimeoutMs);
+          connectTimer.unref?.();
+          const clearConnect = () => { if (connectTimer) { clearTimeout(connectTimer); connectTimer = undefined; } };
+          socket.once('connect', clearConnect);
+          socket.once('close', clearConnect);
+        });
+      }
 
       const onAbort = () => {
         const err = toAbortError(signal.reason);
@@ -83,6 +104,7 @@ export class HttpProxyClient implements UpstreamTransport {
       ctx.res.on('error', onClientResError);
 
       proxyReq.on('error', (err: NodeJS.ErrnoException) => {
+        if (err instanceof GatewayTimeoutError) return settle(err);
         if (signal.aborted) return settle(toAbortError(signal.reason));
         if (err.code === 'ETIMEDOUT' || err.code === 'ESOCKETTIMEDOUT') {
           return settle(new GatewayTimeoutError(`Upstream "${opts.target.serviceName}" socket timed out`, { service: opts.target.serviceName }, err));

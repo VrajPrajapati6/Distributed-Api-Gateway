@@ -1,28 +1,74 @@
 import { readFile } from 'node:fs/promises';
-import type { GatewayConfig, RouteConfig, ServerConfig, ServiceConfig } from './types.js';
+import type { LogLevel } from '../utils/logger.js';
+import type { ApiKeyConfig, GatewayConfig, RouteConfig, SecurityConfig, ServerConfig, ServiceConfig } from './types.js';
 
 const DEFAULTS: ServerConfig = {
   host: '127.0.0.1',
   port: 8080,
   requestTimeoutMs: 15_000,
+  connectTimeoutMs: 3_000,
   keepAliveTimeoutMs: 65_000,
   headersTimeoutMs: 60_000,
   shutdownTimeoutMs: 10_000,
   logLevel: 'info',
 };
 
-export async function loadGatewayConfigFromFile(filePath: string): Promise<GatewayConfig> {
-  return validateGatewayConfig(JSON.parse(await readFile(filePath, 'utf-8')) as Partial<GatewayConfig>);
+export type GatewayConfigInput = Omit<Partial<GatewayConfig>, 'server'> & {
+  server?: Partial<ServerConfig>;
+};
+
+export async function loadGatewayConfigFromFile(
+  filePath: string,
+  env: NodeJS.ProcessEnv = process.env
+): Promise<GatewayConfig> {
+  const parsed = JSON.parse(await readFile(filePath, 'utf-8')) as GatewayConfigInput;
+  return validateGatewayConfig(applyEnvOverrides(parsed, env));
 }
 
-export function validateGatewayConfig(input: Partial<GatewayConfig>): GatewayConfig {
+export function applyEnvOverrides(
+  input: GatewayConfigInput,
+  env: NodeJS.ProcessEnv = process.env
+): GatewayConfigInput {
+  const server: Partial<ServerConfig> = { ...(input.server ?? {}) };
+  if (env.GATEWAY_HOST) server.host = env.GATEWAY_HOST;
+  if (env.GATEWAY_PORT) server.port = Number(env.GATEWAY_PORT);
+  if (env.GATEWAY_LOG_LEVEL) server.logLevel = env.GATEWAY_LOG_LEVEL as LogLevel;
+  if (env.GATEWAY_REQUEST_TIMEOUT_MS) server.requestTimeoutMs = Number(env.GATEWAY_REQUEST_TIMEOUT_MS);
+  if (env.GATEWAY_CONNECT_TIMEOUT_MS) server.connectTimeoutMs = Number(env.GATEWAY_CONNECT_TIMEOUT_MS);
+
+  const security: SecurityConfig = {
+    ...(input.security ?? {}),
+    jwt: input.security?.jwt ? { ...input.security.jwt } : undefined,
+    apiKeys: input.security?.apiKeys ? [...input.security.apiKeys] : undefined,
+  };
+
+  if (env.GATEWAY_JWT_SECRET) {
+    security.jwt = { ...(security.jwt ?? {}), secret: env.GATEWAY_JWT_SECRET };
+  }
+  if (env.GATEWAY_JWT_ISSUER && security.jwt) security.jwt.issuer = env.GATEWAY_JWT_ISSUER;
+  if (env.GATEWAY_JWT_AUDIENCE && security.jwt) security.jwt.audience = env.GATEWAY_JWT_AUDIENCE;
+  if (env.GATEWAY_API_KEYS) {
+    security.apiKeys = parseApiKeysEnv(env.GATEWAY_API_KEYS);
+  }
+
+  return { ...input, server, security };
+}
+
+export function validateGatewayConfig(input: GatewayConfigInput): GatewayConfig {
   const server: ServerConfig = { ...DEFAULTS, ...(input.server ?? {}) };
   if (!server.host || typeof server.host !== 'string') throw new Error('Invalid config: server.host must be non-empty');
   if (!Number.isInteger(server.port) || server.port < 0 || server.port > 65535) {
     throw new Error(`Invalid config: server.port "${server.port}" must be 0-65535`);
   }
-  for (const field of ['requestTimeoutMs', 'keepAliveTimeoutMs', 'headersTimeoutMs', 'shutdownTimeoutMs'] as const) {
+  for (const field of ['requestTimeoutMs', 'connectTimeoutMs', 'keepAliveTimeoutMs', 'headersTimeoutMs', 'shutdownTimeoutMs'] as const) {
     assertPositive(server[field], `server.${field}`);
+  }
+
+  if (input.security?.jwt && !input.security.jwt.secret) {
+    throw new Error('Invalid config: security.jwt.secret must be non-empty');
+  }
+  for (const entry of input.security?.apiKeys ?? []) {
+    if (!entry.key || !entry.subject) throw new Error('Invalid config: apiKeys entries require key and subject');
   }
 
   if (!input.services || typeof input.services !== 'object') throw new Error('Invalid config: services map is required');
@@ -41,6 +87,7 @@ export function validateGatewayConfig(input: Partial<GatewayConfig>): GatewayCon
       }
     }
     if (svc.timeoutMs !== undefined) assertPositive(svc.timeoutMs, `services.${name}.timeoutMs`);
+    if (svc.connectTimeoutMs !== undefined) assertPositive(svc.connectTimeoutMs, `services.${name}.connectTimeoutMs`);
     services[key] = { ...svc, name };
   }
 
@@ -55,7 +102,22 @@ export function validateGatewayConfig(input: Partial<GatewayConfig>): GatewayCon
     return { ...route, methods: route.methods?.map((m) => m.toUpperCase()) };
   });
 
-  return { server, services, routes };
+  return {
+    version: input.version ?? '1.0.0',
+    server,
+    security: input.security,
+    services,
+    routes,
+  };
+}
+
+function parseApiKeysEnv(raw: string): ApiKeyConfig[] {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('[')) return JSON.parse(trimmed) as ApiKeyConfig[];
+  return trimmed.split(',').filter(Boolean).map((item) => {
+    const [key = '', subject = '', rolesRaw = ''] = item.split(':');
+    return { key, subject, roles: rolesRaw ? rolesRaw.split('|').filter(Boolean) : [] };
+  });
 }
 
 function assertPositive(value: number, label: string): void {

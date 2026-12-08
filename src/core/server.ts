@@ -1,11 +1,13 @@
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { validateGatewayConfig, type GatewayConfigInput } from '../config/loader.js';
 import type { GatewayConfig } from '../config/types.js';
 import { createRequestContext } from '../core/context.js';
 import { PipelineEngine, type MiddlewareInput } from '../core/middleware.js';
 import { StaticServiceRegistry } from '../core/registry.js';
 import { Router } from '../core/router.js';
 import {
+  authMiddleware,
   errorHandlerMiddleware,
   proxyHandlerMiddleware,
   requestContextMiddleware,
@@ -27,7 +29,7 @@ export interface GatewayServerOptions {
 }
 
 export class GatewayServer {
-  readonly config: GatewayConfig;
+  private activeConfig: GatewayConfig;
   readonly logger: Logger;
   readonly registry: StaticServiceRegistry;
   readonly router: Router;
@@ -40,12 +42,14 @@ export class GatewayServer {
   private shuttingDown = false;
 
   constructor(options: GatewayServerOptions) {
-    this.config = options.config;
-    this.logger = options.logger ?? new StructuredLogger(this.config.server.logLevel, { component: 'api-gateway' });
-    this.registry = options.registry ?? new StaticServiceRegistry(this.config.services);
-    this.router = new Router(this.config.routes);
+    this.activeConfig = options.config;
+    this.logger = options.logger ?? new StructuredLogger(this.activeConfig.server.logLevel, { component: 'api-gateway' });
+    this.registry = options.registry ?? new StaticServiceRegistry(this.activeConfig.services);
+    this.router = new Router(this.activeConfig.routes);
     this.agentPool = options.agentPool ?? new AgentPool();
     this.transport = options.transport ?? new HttpProxyClient(this.agentPool);
+
+    const getConfig = () => this.activeConfig;
 
     this.pipeline = new PipelineEngine()
       .use(requestContextMiddleware())
@@ -59,6 +63,7 @@ export class GatewayServer {
             ctx.res.end(JSON.stringify({
               status: 'ok',
               service: 'api-gateway',
+              configVersion: this.activeConfig.version ?? '1.0.0',
               uptimeSec: Number(process.uptime().toFixed(2)),
               pools: this.agentPool.getStats(),
             }));
@@ -68,10 +73,11 @@ export class GatewayServer {
         },
       })
       .use(routeResolverMiddleware(this.router, this.registry))
-      .use(timeoutMiddleware(this.config.server.requestTimeoutMs, this.registry));
+      .use(authMiddleware(getConfig))
+      .use(timeoutMiddleware(getConfig, this.registry));
 
     for (const custom of options.routeStageMiddlewares ?? []) this.pipeline.use(custom);
-    this.pipeline.use(proxyHandlerMiddleware(this.transport, this.registry));
+    this.pipeline.use(proxyHandlerMiddleware(this.transport, this.registry, getConfig));
 
     this.server = http.createServer((req, res) => {
       const task = this.handleRequest(req, res);
@@ -79,9 +85,7 @@ export class GatewayServer {
       void task.finally(() => this.activeRequests.delete(task));
     });
 
-    this.server.keepAliveTimeout = this.config.server.keepAliveTimeoutMs;
-    this.server.headersTimeout = this.config.server.headersTimeoutMs;
-    this.server.requestTimeout = this.config.server.requestTimeoutMs;
+    this.applyServerTimeouts(this.activeConfig);
     this.server.on('clientError', (err, socket) => {
       if (socket.destroyed) return;
       if ((err as NodeJS.ErrnoException).code === 'ECONNRESET') return void socket.destroy();
@@ -92,14 +96,33 @@ export class GatewayServer {
     });
   }
 
+  get config(): GatewayConfig {
+    return this.activeConfig;
+  }
+
+  /** Atomically validates and swaps routes, services, and security settings at runtime. */
+  reloadConfig(nextInput: GatewayConfigInput): GatewayConfig {
+    const validated = validateGatewayConfig(nextInput);
+    this.router.replaceRoutes(validated.routes);
+    this.registry.replaceServices(validated.services);
+    this.activeConfig = validated;
+    this.applyServerTimeouts(validated);
+    this.logger.info('Gateway configuration reloaded', {
+      version: validated.version,
+      routeCount: validated.routes.length,
+      serviceCount: Object.keys(validated.services).length,
+    });
+    return validated;
+  }
+
   start(): Promise<{ host: string; port: number }> {
     return new Promise((resolve, reject) => {
       this.server.once('error', reject);
-      this.server.listen(this.config.server.port, this.config.server.host, () => {
+      this.server.listen(this.activeConfig.server.port, this.activeConfig.server.host, () => {
         this.server.off('error', reject);
         const addr = this.server.address() as AddressInfo | null;
-        const bound = { host: addr?.address ?? this.config.server.host, port: addr?.port ?? this.config.server.port };
-        this.logger.info('API Gateway listening', { ...bound, routeCount: this.config.routes.length });
+        const bound = { host: addr?.address ?? this.activeConfig.server.host, port: addr?.port ?? this.activeConfig.server.port };
+        this.logger.info('API Gateway listening', { ...bound, version: this.activeConfig.version, routeCount: this.activeConfig.routes.length });
         resolve(bound);
       });
     });
@@ -114,13 +137,19 @@ export class GatewayServer {
     if (this.activeRequests.size > 0) {
       await Promise.race([
         Promise.allSettled(Array.from(this.activeRequests)),
-        new Promise<void>((r) => setTimeout(r, this.config.server.shutdownTimeoutMs).unref?.()),
+        new Promise<void>((r) => setTimeout(r, this.activeConfig.server.shutdownTimeoutMs).unref?.()),
       ]);
     }
     this.agentPool.destroyAll();
     this.server.closeIdleConnections?.();
     this.server.closeAllConnections?.();
     await closed;
+  }
+
+  private applyServerTimeouts(cfg: GatewayConfig): void {
+    this.server.keepAliveTimeout = cfg.server.keepAliveTimeoutMs;
+    this.server.headersTimeout = cfg.server.headersTimeoutMs;
+    this.server.requestTimeout = cfg.server.requestTimeoutMs;
   }
 
   private async handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {

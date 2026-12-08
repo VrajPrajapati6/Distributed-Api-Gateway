@@ -4,6 +4,7 @@ export interface ServerConfig {
   host: string;
   port: number;
   requestTimeoutMs: number;
+  connectTimeoutMs: number;
   keepAliveTimeoutMs: number;
   headersTimeoutMs: number;
   shutdownTimeoutMs: number;
@@ -26,8 +27,36 @@ export interface ServiceConfig {
   name: string;
   instances: UpstreamInstanceConfig[];
   timeoutMs?: number;
+  connectTimeoutMs?: number;
   preserveHostHeader?: boolean;
   connectionPool?: ConnectionPoolConfig;
+}
+
+export interface JwtConfig {
+  secret: string;
+  issuer?: string;
+  audience?: string;
+  clockSkewSec?: number;
+}
+
+export interface ApiKeyConfig {
+  key: string;
+  subject: string;
+  roles?: string[];
+  scopes?: string[];
+  expiresAt?: string;
+}
+
+export interface SecurityConfig {
+  jwt?: JwtConfig;
+  apiKeys?: ApiKeyConfig[];
+}
+
+export interface RouteAuthPolicy {
+  required?: boolean;
+  schemes?: Array<'jwt' | 'apiKey'>;
+  roles?: string[];
+  scopes?: string[];
 }
 
 export interface RouteConfig {
@@ -40,11 +69,14 @@ export interface RouteConfig {
   rewritePrefix?: string;
   timeoutMs?: number;
   preserveHostHeader?: boolean;
+  auth?: RouteAuthPolicy;
   metadata?: Record<string, unknown>;
 }
 
 export interface GatewayConfig {
+  version?: string;
   server: ServerConfig;
+  security?: SecurityConfig;
   services: Record<string, ServiceConfig>;
   routes: RouteConfig[];
 }

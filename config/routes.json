@@ -1,48 +1,54 @@
 {
+  "version": "1.0.0",
   "server": {
     "host": "127.0.0.1",
     "port": 8080,
     "requestTimeoutMs": 15000,
+    "connectTimeoutMs": 3000,
     "keepAliveTimeoutMs": 65000,
     "headersTimeoutMs": 60000,
     "shutdownTimeoutMs": 10000,
     "logLevel": "info"
   },
+  "security": {
+    "jwt": {
+      "secret": "dev-gateway-secret-change-in-production",
+      "issuer": "api-infrastructure"
+    },
+    "apiKeys": [
+      {
+        "key": "dev-service-key-1",
+        "subject": "internal-checkout-client",
+        "roles": ["customer", "service"],
+        "scopes": ["orders:write", "payments:write"]
+      }
+    ]
+  },
   "services": {
     "user-service": {
       "name": "user-service",
       "timeoutMs": 5000,
-      "instances": [
-        { "id": "user-1", "url": "http://127.0.0.1:4001" }
-      ]
+      "instances": [{ "id": "user-1", "url": "http://127.0.0.1:4001" }]
     },
     "order-service": {
       "name": "order-service",
       "timeoutMs": 5000,
-      "instances": [
-        { "id": "order-1", "url": "http://127.0.0.1:4002" }
-      ]
+      "instances": [{ "id": "order-1", "url": "http://127.0.0.1:4002" }]
     },
     "payment-service": {
       "name": "payment-service",
       "timeoutMs": 5000,
-      "instances": [
-        { "id": "payment-1", "url": "http://127.0.0.1:4003" }
-      ]
+      "instances": [{ "id": "payment-1", "url": "http://127.0.0.1:4003" }]
     },
     "inventory-service": {
       "name": "inventory-service",
       "timeoutMs": 5000,
-      "instances": [
-        { "id": "inventory-1", "url": "http://127.0.0.1:4004" }
-      ]
+      "instances": [{ "id": "inventory-1", "url": "http://127.0.0.1:4004" }]
     },
     "notification-service": {
       "name": "notification-service",
       "timeoutMs": 5000,
-      "instances": [
-        { "id": "notification-1", "url": "http://127.0.0.1:4005" }
-      ]
+      "instances": [{ "id": "notification-1", "url": "http://127.0.0.1:4005" }]
     }
   },
   "routes": [
@@ -56,13 +62,15 @@
       "id": "orders-api",
       "pathPrefix": "/api/orders",
       "service": "order-service",
-      "stripPrefix": "/api"
+      "stripPrefix": "/api",
+      "auth": { "required": true, "schemes": ["jwt", "apiKey"], "roles": ["customer", "admin"] }
     },
     {
       "id": "payments-api",
       "pathPrefix": "/api/payments",
       "service": "payment-service",
-      "stripPrefix": "/api"
+      "stripPrefix": "/api",
+      "auth": { "required": true, "schemes": ["jwt", "apiKey"], "roles": ["customer", "admin"], "scopes": ["payments:write"] }
     },
     {
       "id": "inventory-api",

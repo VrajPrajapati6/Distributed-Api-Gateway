@@ -1,0 +1,42 @@
+import { describe, expect, it } from 'vitest';
+import { applyEnvOverrides, validateGatewayConfig } from '../../src/config/loader.js';
+import { StaticServiceRegistry } from '../../src/core/registry.js';
+
+describe('Configuration & Service Registry', () => {
+  const baseInput = {
+    version: '1.0.0',
+    services: {
+      'user-service': { name: 'user-service', instances: [{ id: 'u1', url: 'http://127.0.0.1:4001' }] },
+    },
+    routes: [
+      { id: 'users', pathPrefix: '/api/users', service: 'user-service' },
+    ],
+  };
+
+  it('applies environment overrides cleanly onto base configuration', () => {
+    const merged = applyEnvOverrides(baseInput, {
+      GATEWAY_HOST: '0.0.0.0',
+      GATEWAY_PORT: '9090',
+      GATEWAY_REQUEST_TIMEOUT_MS: '7500',
+      GATEWAY_CONNECT_TIMEOUT_MS: '1500',
+      GATEWAY_JWT_SECRET: 'env-secret',
+      GATEWAY_API_KEYS: 'k1:svc1:admin|ops',
+    });
+    const validated = validateGatewayConfig(merged);
+    expect(validated.server.host).toBe('0.0.0.0');
+    expect(validated.server.port).toBe(9090);
+    expect(validated.server.requestTimeoutMs).toBe(7500);
+    expect(validated.server.connectTimeoutMs).toBe(1500);
+    expect(validated.security?.jwt?.secret).toBe('env-secret');
+    expect(validated.security?.apiKeys?.[0]).toEqual({ key: 'k1', subject: 'svc1', roles: ['admin', 'ops'] });
+  });
+
+  it('supports runtime instance health toggling and service deregistration', () => {
+    const registry = new StaticServiceRegistry(validateGatewayConfig(baseInput).services);
+    expect(registry.setInstanceHealth('user-service', 'u1', false)).toBe(true);
+    expect(() => registry.selectInstance('user-service', {} as never)).toThrow(/No healthy instances/);
+    expect(registry.setInstanceHealth('user-service', 'u1', true)).toBe(true);
+    expect(registry.selectInstance('user-service', {} as never).id).toBe('u1');
+    expect(registry.deregisterService('user-service')).toBe(true);
+  });
+});

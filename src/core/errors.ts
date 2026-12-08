@@ -25,6 +25,18 @@ export class BadRequestError extends GatewayError {
   }
 }
 
+export class UnauthorizedError extends GatewayError {
+  constructor(message = 'Authentication required', details?: Record<string, unknown>) {
+    super(message, 401, 'UNAUTHORIZED', { expose: true, details });
+  }
+}
+
+export class ForbiddenError extends GatewayError {
+  constructor(message = 'Insufficient permissions', details?: Record<string, unknown>) {
+    super(message, 403, 'FORBIDDEN', { expose: true, details });
+  }
+}
+
 export class RouteNotFoundError extends GatewayError {
   constructor(path: string, method: string) {
     super(`No route matched ${method} ${path}`, 404, 'ROUTE_NOT_FOUND', { details: { path, method } });
