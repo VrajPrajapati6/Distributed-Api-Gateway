@@ -10,6 +10,7 @@ import {
   authMiddleware,
   errorHandlerMiddleware,
   proxyHandlerMiddleware,
+  rateLimitMiddleware,
   requestContextMiddleware,
   requestLoggerMiddleware,
   routeResolverMiddleware,
@@ -17,6 +18,7 @@ import {
 } from '../middleware/core.js';
 import { AgentPool } from '../proxy/agentPool.js';
 import { HttpProxyClient, type UpstreamTransport } from '../proxy/httpProxy.js';
+import { TokenBucketLimiter } from '../traffic/tokenBucket.js';
 import { StructuredLogger, type Logger } from '../utils/logger.js';
 
 export interface GatewayServerOptions {
@@ -25,6 +27,7 @@ export interface GatewayServerOptions {
   registry?: StaticServiceRegistry;
   agentPool?: AgentPool;
   transport?: UpstreamTransport;
+  rateLimiter?: TokenBucketLimiter;
   routeStageMiddlewares?: MiddlewareInput[];
 }
 
@@ -35,6 +38,7 @@ export class GatewayServer {
   readonly router: Router;
   readonly agentPool: AgentPool;
   readonly transport: UpstreamTransport;
+  readonly rateLimiter: TokenBucketLimiter;
   readonly pipeline: PipelineEngine;
 
   private readonly server: http.Server;
@@ -48,6 +52,7 @@ export class GatewayServer {
     this.router = new Router(this.activeConfig.routes);
     this.agentPool = options.agentPool ?? new AgentPool();
     this.transport = options.transport ?? new HttpProxyClient(this.agentPool);
+    this.rateLimiter = options.rateLimiter ?? new TokenBucketLimiter();
 
     const getConfig = () => this.activeConfig;
 
@@ -74,6 +79,7 @@ export class GatewayServer {
       })
       .use(routeResolverMiddleware(this.router, this.registry))
       .use(authMiddleware(getConfig))
+      .use(rateLimitMiddleware(getConfig, this.rateLimiter))
       .use(timeoutMiddleware(getConfig, this.registry));
 
     for (const custom of options.routeStageMiddlewares ?? []) this.pipeline.use(custom);

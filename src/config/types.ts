@@ -52,6 +52,15 @@ export interface SecurityConfig {
   apiKeys?: ApiKeyConfig[];
 }
 
+export type RateLimitStrategy = 'ip' | 'apiKey' | 'route';
+
+export interface RateLimitConfig {
+  enabled: boolean;
+  capacity: number;
+  refillRate: number;
+  strategy: RateLimitStrategy;
+}
+
 export interface RouteAuthPolicy {
   required?: boolean;
   schemes?: Array<'jwt' | 'apiKey'>;
@@ -70,6 +79,7 @@ export interface RouteConfig {
   timeoutMs?: number;
   preserveHostHeader?: boolean;
   auth?: RouteAuthPolicy;
+  rateLimit?: RateLimitConfig;
   metadata?: Record<string, unknown>;
 }
 
@@ -77,6 +87,7 @@ export interface GatewayConfig {
   version?: string;
   server: ServerConfig;
   security?: SecurityConfig;
+  rateLimit?: RateLimitConfig;
   services: Record<string, ServiceConfig>;
   routes: RouteConfig[];
 }

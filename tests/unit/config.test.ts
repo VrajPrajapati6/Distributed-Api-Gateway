@@ -39,4 +39,27 @@ describe('Configuration & Service Registry', () => {
     expect(registry.selectInstance('user-service', {} as never).id).toBe('u1');
     expect(registry.deregisterService('user-service')).toBe(true);
   });
+
+  it('validates rateLimit configuration and rejects invalid capacity, refillRate, or strategy', () => {
+    expect(() =>
+      validateGatewayConfig({
+        ...baseInput,
+        rateLimit: { enabled: true, capacity: 0, refillRate: 5, strategy: 'ip' },
+      })
+    ).toThrow(/capacity/);
+
+    expect(() =>
+      validateGatewayConfig({
+        ...baseInput,
+        rateLimit: { enabled: true, capacity: 10, refillRate: -1, strategy: 'ip' },
+      })
+    ).toThrow(/refillRate/);
+
+    expect(() =>
+      validateGatewayConfig({
+        ...baseInput,
+        routes: [{ id: 'r1', pathPrefix: '/api/users', service: 'user-service', rateLimit: { enabled: true, capacity: 5, refillRate: 1, strategy: 'invalid' as never } }],
+      })
+    ).toThrow(/strategy/);
+  });
 });

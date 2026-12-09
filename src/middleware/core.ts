@@ -5,6 +5,7 @@ import {
   GatewayTimeoutError,
   MethodNotAllowedError,
   ServiceUnavailableError,
+  TooManyRequestsError,
   UnauthorizedError,
 } from '../core/errors.js';
 import type { Middleware } from '../core/middleware.js';
@@ -12,6 +13,7 @@ import type { UpstreamSelector } from '../core/registry.js';
 import type { Router } from '../core/router.js';
 import type { UpstreamTransport } from '../proxy/httpProxy.js';
 import { authenticateRequest, authorizeIdentity } from '../security/auth.js';
+import { buildRateLimitKey, type TokenBucketLimiter } from '../traffic/tokenBucket.js';
 import type { Logger } from '../utils/logger.js';
 
 /** Sets correlation headers early so even short-circuited/error responses include them. */
@@ -94,6 +96,9 @@ export function errorHandlerMiddleware(logger: Logger): Middleware {
         if (err instanceof UnauthorizedError) {
           headers['WWW-Authenticate'] = 'Bearer, ApiKey';
         }
+        if (err instanceof TooManyRequestsError) {
+          headers['Retry-After'] = String(err.retryAfterSeconds);
+        }
 
         ctx.res.writeHead(statusCode, headers);
         ctx.res.end(JSON.stringify({
@@ -129,6 +134,38 @@ export function authMiddleware(getConfig: () => GatewayConfig): Middleware {
         authorizeIdentity(identity, policy);
         ctx.identity = identity;
       }
+      await next();
+    },
+  };
+}
+
+/** Applies Token Bucket rate limiting using route policy or global fallback before upstream forwarding. */
+export function rateLimitMiddleware(getConfig: () => GatewayConfig, limiter: TokenBucketLimiter): Middleware {
+  return {
+    name: 'rateLimit',
+    async handle(ctx, next) {
+      const policy = ctx.route?.config.rateLimit ?? getConfig().rateLimit;
+      if (!policy?.enabled) {
+        await next();
+        return;
+      }
+
+      const scopePrefix = ctx.route?.config.rateLimit ? `route:${ctx.route.config.id}` : 'global';
+      const key = buildRateLimitKey(ctx, policy.strategy, scopePrefix);
+      const decision = limiter.consume(key, policy);
+
+      if (!ctx.res.headersSent) {
+        ctx.res.setHeader('RateLimit-Limit', String(decision.limit));
+        ctx.res.setHeader('RateLimit-Remaining', String(decision.remaining));
+      }
+
+      if (!decision.allowed) {
+        throw new TooManyRequestsError(decision.retryAfterSeconds, 'Rate limit exceeded', {
+          strategy: policy.strategy,
+          routeId: ctx.route?.config.id,
+        });
+      }
+
       await next();
     },
   };

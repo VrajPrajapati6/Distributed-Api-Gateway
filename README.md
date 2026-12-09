@@ -22,11 +22,10 @@ Part 1 establishes the **Gateway Core Engine** across seven foundational enginee
 7. **Concurrency, Timeouts & Resource Management** — Non-blocking asynchronous I/O, backpressure via `stream.pipe`, `AbortController` disconnect/timeout propagation, connection timeouts (`connectTimeoutMs`), isolated per-request error boundaries, and graceful connection draining on shutdown.
 
 ### Scope & Limitations (Intentional Boundaries)
-Part 1 intentionally **does not** implement later-phase features (deferred to Parts 2–5):
-- No Rate Limiting (Token Bucket / Sliding Window) or Multi-Tenant Deficit Round Robin scheduling (Part 2).
-- No Load Balancing algorithms beyond first-healthy selection in `StaticServiceRegistry` (Part 2).
+Part 1 + Section 2.1 intentionally **do not** implement later-phase features:
+- No Sliding Window / Fixed Window / Leaky Bucket / GCRA rate limiters, Load Balancing algorithms, or Multi-Tenant Deficit Round Robin scheduling (remaining Part 2 modules).
 - No In-Memory LRU Cache, Single-Flight coalescing, or Circuit Breaker state machines (Part 3).
-- No Redis, PostgreSQL, or multi-gateway distributed coordination (Part 4).
+- No Redis, PostgreSQL, or multi-gateway distributed rate limiting/coordination (Part 4).
 - No Prometheus/Grafana/OpenTelemetry exporters or Docker deployment (Part 5).
 
 ---
@@ -46,16 +45,18 @@ flowchart TD
         MW4["4. gatewayHealth (/_gateway/health)"]
         MW5["5. routeResolverMiddleware"]
         MW6["6. authMiddleware (JWT / API Key / RBAC)"]
-        MW7["7. timeoutMiddleware (AbortController)"]
-        MW8["8. [Optional routeStageMiddlewares]"]
-        MW9["9. proxyHandlerMiddleware"]
-        MW1 --> MW2 --> MW3 --> MW4 --> MW5 --> MW6 --> MW7 --> MW8 --> MW9
+        MW7["7. rateLimitMiddleware (Token Bucket)"]
+        MW8["8. timeoutMiddleware (AbortController)"]
+        MW9["9. [Optional routeStageMiddlewares]"]
+        MW10["10. proxyHandlerMiddleware"]
+        MW1 --> MW2 --> MW3 --> MW4 --> MW5 --> MW6 --> MW7 --> MW8 --> MW9 --> MW10
     end
 
     MW5 --> Router["Router (Exact / :param / Prefix / Wildcard)"]
     MW5 --> Registry["StaticServiceRegistry (UpstreamSelector)"]
     MW6 --> Auth["Security Module (verifyJwt / verifyApiKey / authorizeIdentity)"]
-    MW9 --> Transport["HttpProxyClient (UpstreamTransport)"]
+    MW7 --> Limiter["TokenBucketLimiter (src/traffic/tokenBucket.ts)"]
+    MW10 --> Transport["HttpProxyClient (UpstreamTransport)"]
     Transport --> Pool["AgentPool (Keep-Alive HTTP/HTTPS Pools)"]
 
     Pool --> S1["User Service (:4001)"]
@@ -106,15 +107,20 @@ sequenceDiagram
             A-->>P: throw UnauthorizedError (401) / ForbiddenError (403)
             P-->>C: errorHandler formats JSON error + WWW-Authenticate
         else Auth passes (or route is public)
-            P->>T: 7. timeout: arm deadline timer on ctx.abortController
-            P->>HP: 8. proxyHandler -> HttpProxyClient.forward(ctx, opts)
-            HP->>HP: buildUpstreamHeaders (strip hop-by-hop, add X-Forwarded-*, X-Auth-*)
-            HP->>B: Reuse pooled keep-alive socket + stream req body
-            B-->>HP: Upstream status, headers, response stream
-            HP->>HP: buildDownstreamHeaders (strip hop-by-hop, keep correlation IDs)
-            HP-->>C: writeHead + stream proxyRes directly to res
-            T-->>P: finally: clearTimeout(timer)
-            P-->>P: 2. requestLogger finally: emit structured JSON log with status & durationMs
+            P->>P: 7. rateLimit: consume token from TokenBucketLimiter
+            alt Bucket empty
+                P-->>C: 429 Too Many Requests + RateLimit-* + Retry-After
+            else Token consumed
+                P->>T: 8. timeout: arm deadline timer on ctx.abortController
+                P->>HP: 9. proxyHandler -> HttpProxyClient.forward(ctx, opts)
+                HP->>HP: buildUpstreamHeaders (strip hop-by-hop, add X-Forwarded-*, X-Auth-*)
+                HP->>B: Reuse pooled keep-alive socket + stream req body
+                B-->>HP: Upstream status, headers, response stream
+                HP->>HP: buildDownstreamHeaders (strip hop-by-hop, keep correlation IDs)
+                HP-->>C: writeHead + stream proxyRes directly to res
+                T-->>P: finally: clearTimeout(timer)
+                P-->>P: 2. requestLogger finally: emit structured JSON log with status & durationMs
+            end
         end
     end
 ```
@@ -278,6 +284,16 @@ sequenceDiagram
 - **Two-tier Timeouts:** `connectTimeoutMs` caps TCP handshake duration on `socket` before `'connect'`; `timeoutMiddleware` caps end-to-end request duration via `ctx.abortController`.
 - **Graceful Shutdown (`GatewayServer.stop`):** Stops accepting new connections (`server.close()`), rejects new requests arriving during shutdown with `503`, awaits `activeRequests` up to `shutdownTimeoutMs`, then destroys idle/pooled upstream sockets cleanly.
 
+### 7. Token Bucket Rate Limiting (`src/traffic/tokenBucket.ts`, `src/middleware/core.ts`)
+- **Algorithm:** Each bucket stores `{ tokens, lastRefillMs }` using a monotonic clock (`performance.now()`). On each `consume()`, elapsed seconds since `lastRefillMs` refill `tokens = min(capacity, tokens + elapsedSec * refillRate)`. If `tokens >= 1`, one token is deducted and the request proceeds; otherwise `TooManyRequestsError` (`429`) is thrown with `Retry-After = max(1, ceil((1 - tokens) / refillRate))` seconds. No background refill timers are used.
+- **Client Identification (`buildRateLimitKey`):**
+  - `ip`: Uses verified socket IP (`ctx.clientIp`), ignoring spoofable `X-Forwarded-For` headers.
+  - `apiKey`: Uses verified `ctx.identity.subject` populated by `authMiddleware` (falling back to `ctx.clientIp` on unauthenticated routes), never trusting raw unverified headers.
+  - `route`: Shares one bucket across a route (`ctx.route.config.id`).
+- **Pipeline Integration & Headers:** `rateLimitMiddleware` executes immediately after `authMiddleware` and before `timeoutMiddleware`/`proxyHandlerMiddleware`, so rejected requests never reach backends. Every evaluated response carries `RateLimit-Limit` and `RateLimit-Remaining`, and `429` responses also include `Retry-After`.
+- **Concurrency & Memory Bounds:** `TokenBucketLimiter.consume()` is synchronous (atomic within a single Node.js event loop, though not cross-process/distributed). `Map` insertion order acts as an $O(1)$ LRU index to evict idle buckets (`idleTtlMs`) and cap total buckets (`maxBuckets`).
+- **Configuration:** Configured globally (`rateLimit`) or per route (`routes[].rateLimit`) with `{ enabled, capacity, refillRate, strategy }`.
+
 ---
 
 ## F. CS Fundamentals and System Design Mapping
@@ -339,6 +355,8 @@ API-Infra/
 │   │   └── httpProxy.ts                # Streaming HttpProxyClient + connect timeout + abort handling
 │   ├── security/
 │   │   └── auth.ts                     # HS256 JWT verifier, SHA-256 API key verifier, RBAC
+│   ├── traffic/
+│   │   └── tokenBucket.ts              # TokenBucketLimiter (lazy refill, LRU/idle eviction, key builder)
 │   ├── utils/
 │   │   └── logger.ts                   # Structured JSON logger
 │   └── index.ts                        # CLI entry point + SIGINT/SIGTERM shutdown
@@ -348,10 +366,12 @@ API-Infra/
     │   ├── config.test.ts              # Env overrides, validation, and dynamic registry tests
     │   ├── headers.test.ts             # Hop-by-hop stripping, Host, X-Forwarded-*, Via tests
     │   ├── pipeline.test.ts            # Onion ordering, short-circuit, error propagation, double-next
-    │   └── router.test.ts              # Priority ranking, params, wildcards, 405, dynamic routes
+    │   ├── router.test.ts              # Priority ranking, params, wildcards, 405, dynamic routes
+    │   └── tokenBucket.test.ts         # Token refill, capacity cap, Retry-After, eviction, key isolation
     └── integration/
         ├── testHarness.ts              # Ephemeral-port gateway + 5-service test harness
         ├── gateway.test.ts             # Health, CRUD methods across all 5 services, custom middleware
+        ├── rateLimit.test.ts           # Live 429 enforcement, RateLimit-*/Retry-After, backend bypass check
         ├── security.test.ts            # Live 401/403/200 JWT & API key, param route, runtime reloadConfig
         ├── streaming.test.ts           # Chunked response, 1 MB streaming body, client abort propagation
         ├── failures.test.ts            # 404, 405, upstream 500, 504 timeout, 502 dead backend isolation
@@ -386,6 +406,10 @@ npm run build
 | `GATEWAY_JWT_ISSUER` | Expected JWT `iss` claim | `api-infrastructure` |
 | `GATEWAY_JWT_AUDIENCE` | Expected JWT `aud` claim | *(unset)* |
 | `GATEWAY_API_KEYS` | JSON array or `key:subject:role1\|role2` CSV | Dev key `dev-service-key-1` |
+| `GATEWAY_RATE_LIMIT_ENABLED` | Enable global Token Bucket rate limiting | `true` |
+| `GATEWAY_RATE_LIMIT_CAPACITY` | Global bucket capacity (max tokens) | `60` |
+| `GATEWAY_RATE_LIMIT_REFILL_RATE` | Global refill rate (tokens/sec) | `10` |
+| `GATEWAY_RATE_LIMIT_STRATEGY` | `ip`, `apiKey`, or `route` | `ip` |
 
 ### Running Locally (Two Terminals)
 1. Start the five lightweight backend services (`:4001`–`:4005`):
@@ -421,6 +445,19 @@ curl -X POST http://127.0.0.1:8080/api/payments/charge \
   -d "{\"orderId\":\"ord-1\",\"amount\":75}"
 ```
 
+Example `429 Too Many Requests` response when a bucket is exhausted:
+```http
+HTTP/1.1 429 Too Many Requests
+Content-Type: application/json; charset=utf-8
+RateLimit-Limit: 10
+RateLimit-Remaining: 0
+Retry-After: 1
+X-Request-Id: ...
+X-Trace-Id: ...
+
+{"error":{"code":"RATE_LIMIT_EXCEEDED","message":"Rate limit exceeded","statusCode":429,"requestId":"...","traceId":"..."}}
+```
+
 ---
 
 ## J. Testing and Validation
@@ -433,13 +470,15 @@ npx vitest run tests/integration  # Run real-HTTP integration tests only
 ```
 
 ### Verified Scenarios
-- **Unit Tests (5 files, 17 tests):**
+- **Unit Tests (6 files, 23 tests):**
+  - `tokenBucket.test.ts`: Token consumption, empty rejection, monotonic refill, capacity cap, `Retry-After` math, idle/LRU eviction, safe key derivation (`ip`, `apiKey`, `route`).
   - `router.test.ts`: Exact > `:param` > prefix > `*` wildcard specificity, boundary safety, `405` allowed methods, runtime registration/unregistration, path rewriting.
   - `auth.test.ts`: HS256 JWT validation, `exp`/`iss`/`aud`, tampered signatures, SHA-256 API key validation + expiration, `401` vs `403` RBAC separation.
-  - `config.test.ts`: `GATEWAY_*` env overrides, validation, instance health toggle, deregistration.
+  - `config.test.ts`: `GATEWAY_*` env overrides, validation (including `rateLimit` bounds), instance health toggle, deregistration.
   - `headers.test.ts`: Standard + `Connection`-nominated hop-by-hop stripping, `Host` preservation, `X-Forwarded-*`, `Via`, correlation IDs.
   - `pipeline.test.ts`: Onion execution order, short-circuiting with outer unwinding, error propagation, double-`next()` guard.
-- **Integration Tests (5 files, 16 real-socket HTTP tests):**
+- **Integration Tests (6 files, 19 real-socket HTTP tests):**
+  - `rateLimit.test.ts`: `RateLimit-Limit`/`RateLimit-Remaining` headers, `429` + `Retry-After`, backend call count verification on `429`, monotonic refill, independent per-API-Key and per-route buckets, disabled pass-through.
   - `gateway.test.ts`: `/_gateway/health`, `GET`/`POST`/`PUT`/`PATCH`/`DELETE` across all 5 services, custom middleware short-circuiting.
   - `security.test.ts`: Live `401`/`403`/`200` with JWT & API key, `X-Auth-Subject`/`X-Auth-Roles` propagation, parameterized `/api/users/:id`, invalid vs valid runtime `reloadConfig()`.
   - `streaming.test.ts`: Chunked streaming responses, 1 MB payload round-trip without truncation, client abort cancelling upstream request.

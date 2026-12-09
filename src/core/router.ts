@@ -25,10 +25,7 @@ const KIND_PRIORITY: Record<RouteKind, number> = {
   wildcard: 1,
 };
 
-/**
- * Deterministic routing table supporting exact paths, `:param` segments,
- * boundary-safe prefixes, and `*` wildcards with dynamic registration.
- */
+/** Deterministic routing table supporting exact, `:param`, prefix, and `*` wildcard routes. */
 export class Router {
   private routes: CompiledRoute[] = [];
 

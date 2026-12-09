@@ -51,6 +51,16 @@ export class MethodNotAllowedError extends GatewayError {
   }
 }
 
+export class TooManyRequestsError extends GatewayError {
+  constructor(
+    readonly retryAfterSeconds: number,
+    message = 'Rate limit exceeded',
+    details?: Record<string, unknown>
+  ) {
+    super(message, 429, 'RATE_LIMIT_EXCEEDED', { expose: true, details });
+  }
+}
+
 export class BadGatewayError extends GatewayError {
   constructor(message = 'Upstream service request failed', details?: Record<string, unknown>, cause?: unknown) {
     super(message, 502, 'BAD_GATEWAY', { expose: true, details, cause });

@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import type { LogLevel } from '../utils/logger.js';
-import type { ApiKeyConfig, GatewayConfig, RouteConfig, SecurityConfig, ServerConfig, ServiceConfig } from './types.js';
+import type { ApiKeyConfig, GatewayConfig, RateLimitConfig, RateLimitStrategy, RouteConfig, SecurityConfig, ServerConfig, ServiceConfig } from './types.js';
 
 const DEFAULTS: ServerConfig = {
   host: '127.0.0.1',
@@ -51,7 +51,28 @@ export function applyEnvOverrides(
     security.apiKeys = parseApiKeysEnv(env.GATEWAY_API_KEYS);
   }
 
-  return { ...input, server, security };
+  let rateLimit = input.rateLimit ? { ...input.rateLimit } : undefined;
+  if (
+    env.GATEWAY_RATE_LIMIT_ENABLED !== undefined ||
+    env.GATEWAY_RATE_LIMIT_CAPACITY !== undefined ||
+    env.GATEWAY_RATE_LIMIT_REFILL_RATE !== undefined ||
+    env.GATEWAY_RATE_LIMIT_STRATEGY !== undefined
+  ) {
+    rateLimit = {
+      enabled: env.GATEWAY_RATE_LIMIT_ENABLED !== undefined
+        ? env.GATEWAY_RATE_LIMIT_ENABLED === 'true'
+        : (rateLimit?.enabled ?? true),
+      capacity: env.GATEWAY_RATE_LIMIT_CAPACITY !== undefined
+        ? Number(env.GATEWAY_RATE_LIMIT_CAPACITY)
+        : (rateLimit?.capacity ?? 60),
+      refillRate: env.GATEWAY_RATE_LIMIT_REFILL_RATE !== undefined
+        ? Number(env.GATEWAY_RATE_LIMIT_REFILL_RATE)
+        : (rateLimit?.refillRate ?? 10),
+      strategy: (env.GATEWAY_RATE_LIMIT_STRATEGY as RateLimitStrategy | undefined) ?? rateLimit?.strategy ?? 'ip',
+    };
+  }
+
+  return { ...input, server, security, rateLimit };
 }
 
 export function validateGatewayConfig(input: GatewayConfigInput): GatewayConfig {
@@ -70,6 +91,7 @@ export function validateGatewayConfig(input: GatewayConfigInput): GatewayConfig 
   for (const entry of input.security?.apiKeys ?? []) {
     if (!entry.key || !entry.subject) throw new Error('Invalid config: apiKeys entries require key and subject');
   }
+  if (input.rateLimit) validateRateLimit(input.rateLimit, 'rateLimit');
 
   if (!input.services || typeof input.services !== 'object') throw new Error('Invalid config: services map is required');
   const services: Record<string, ServiceConfig> = {};
@@ -99,6 +121,7 @@ export function validateGatewayConfig(input: GatewayConfigInput): GatewayConfig 
     if (!route.pathPrefix?.startsWith('/')) throw new Error(`Invalid config: route "${route.id}" pathPrefix must start with "/"`);
     if (!services[route.service]) throw new Error(`Invalid config: route "${route.id}" references unknown service "${route.service}"`);
     if (route.timeoutMs !== undefined) assertPositive(route.timeoutMs, `routes.${route.id}.timeoutMs`);
+    if (route.rateLimit) validateRateLimit(route.rateLimit, `routes.${route.id}.rateLimit`);
     return { ...route, methods: route.methods?.map((m) => m.toUpperCase()) };
   });
 
@@ -106,9 +129,23 @@ export function validateGatewayConfig(input: GatewayConfigInput): GatewayConfig 
     version: input.version ?? '1.0.0',
     server,
     security: input.security,
+    rateLimit: input.rateLimit,
     services,
     routes,
   };
+}
+
+const VALID_STRATEGIES = new Set<RateLimitStrategy>(['ip', 'apiKey', 'route']);
+
+function validateRateLimit(cfg: RateLimitConfig, label: string): void {
+  if (typeof cfg.enabled !== 'boolean') {
+    throw new Error(`Invalid config: ${label}.enabled must be a boolean`);
+  }
+  assertPositive(cfg.capacity, `${label}.capacity`);
+  assertPositive(cfg.refillRate, `${label}.refillRate`);
+  if (!VALID_STRATEGIES.has(cfg.strategy)) {
+    throw new Error(`Invalid config: ${label}.strategy must be "ip", "apiKey", or "route"`);
+  }
 }
 
 function parseApiKeysEnv(raw: string): ApiKeyConfig[] {

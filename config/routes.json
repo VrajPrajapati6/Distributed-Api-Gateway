@@ -24,6 +24,12 @@
       }
     ]
   },
+  "rateLimit": {
+    "enabled": true,
+    "capacity": 60,
+    "refillRate": 10,
+    "strategy": "ip"
+  },
   "services": {
     "user-service": {
       "name": "user-service",
@@ -70,7 +76,8 @@
       "pathPrefix": "/api/payments",
       "service": "payment-service",
       "stripPrefix": "/api",
-      "auth": { "required": true, "schemes": ["jwt", "apiKey"], "roles": ["customer", "admin"], "scopes": ["payments:write"] }
+      "auth": { "required": true, "schemes": ["jwt", "apiKey"], "roles": ["customer", "admin"], "scopes": ["payments:write"] },
+      "rateLimit": { "enabled": true, "capacity": 10, "refillRate": 2, "strategy": "apiKey" }
     },
     {
       "id": "inventory-api",

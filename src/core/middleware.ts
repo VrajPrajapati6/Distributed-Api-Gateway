@@ -8,10 +8,7 @@ export interface Middleware {
 }
 export type MiddlewareInput = Middleware | MiddlewareFn;
 
-/**
- * Onion-style async middleware pipeline supporting ordered execution,
- * short-circuiting (returning without `next()`), and a double-`next()` guard.
- */
+/** Onion async pipeline supporting ordered execution, short-circuiting, and double-`next()` checks. */
 export class PipelineEngine {
   private readonly middlewares: Middleware[] = [];
 
