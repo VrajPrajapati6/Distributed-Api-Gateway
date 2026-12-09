@@ -3,14 +3,15 @@ import type { RequestContext } from '../core/context.js';
 import { ServiceUnavailableError } from '../core/errors.js';
 import type { RegisteredService, StaticServiceRegistry, UpstreamInstance, UpstreamSelector } from '../core/registry.js';
 
-/** Distributes requests across healthy service instances and tracks active in-flight counts. */
+/** Distributes requests across healthy instances, tracking active counts and EWMA latency. */
 export class LoadBalancer implements UpstreamSelector {
   private readonly rrIndex = new Map<string, number>();
 
   constructor(
     private readonly registry: StaticServiceRegistry,
-    private readonly getDefaultStrategy: () => LoadBalancingStrategy = () => 'round-robin'
-  ) { }
+    private readonly getDefaultStrategy: () => LoadBalancingStrategy = () => 'round-robin',
+    private readonly getEwmaAlpha: () => number = () => 0.3
+  ) {}
 
   getService(serviceName: string): RegisteredService | undefined {
     return this.registry.getService(serviceName);
@@ -39,6 +40,16 @@ export class LoadBalancer implements UpstreamSelector {
     instance.activeConnections = Math.max(0, instance.activeConnections - 1);
   }
 
+  recordLatency(instance: UpstreamInstance, latencyMs: number): void {
+    const sample = Math.max(0, latencyMs);
+    if (instance.ewmaLatencyMs === undefined) {
+      instance.ewmaLatencyMs = sample;
+      return;
+    }
+    const alpha = this.getEwmaAlpha();
+    instance.ewmaLatencyMs = alpha * sample + (1 - alpha) * instance.ewmaLatencyMs;
+  }
+
   private selectRoundRobin(serviceName: string, instances: readonly UpstreamInstance[]): UpstreamInstance | undefined {
     const len = instances.length;
     const start = (this.rrIndex.get(serviceName) ?? 0) % len;
@@ -58,9 +69,15 @@ export class LoadBalancer implements UpstreamSelector {
     let best: UpstreamInstance | undefined;
     for (const candidate of instances) {
       if (!candidate.healthy) continue;
-      // Strict `<` breaks ties deterministically by registration order.
       if (!best || candidate.activeConnections < best.activeConnections) {
         best = candidate;
+        continue;
+      }
+      // Break activeConnections ties by lower EWMA latency (0 treats unmeasured nodes optimistically).
+      if (candidate.activeConnections === best.activeConnections) {
+        if ((candidate.ewmaLatencyMs ?? 0) < (best.ewmaLatencyMs ?? 0)) {
+          best = candidate;
+        }
       }
     }
     return best;

@@ -45,4 +45,21 @@ describe('Authentication & RBAC', () => {
     expect(() => authorizeIdentity(identity, { roles: ['viewer'], scopes: ['payments:write'] })).toThrow(ForbiddenError);
     expect(() => authorizeIdentity(identity, { roles: ['viewer'], scopes: ['orders:read'] })).not.toThrow();
   });
+
+  it('extracts verified tenantId from JWT/API key and rejects missing or malformed tenantId', () => {
+    const withTenant = signJwt({ sub: 'u1', tenantId: 'acme', exp: Math.floor(Date.now() / 1000) + 60 }, secret);
+    const id1 = authenticateRequest({ authorization: `Bearer ${withTenant}` }, { required: true, requireTenant: true }, { jwt: { secret } });
+    expect(id1.tenantId).toBe('acme');
+    expect(() => authorizeIdentity(id1, { requireTenant: true })).not.toThrow();
+
+    const noTenant = signJwt({ sub: 'u1', exp: Math.floor(Date.now() / 1000) + 60 }, secret);
+    const id2 = authenticateRequest({ authorization: `Bearer ${noTenant}` }, { required: true }, { jwt: { secret } });
+    expect(() => authorizeIdentity(id2, { requireTenant: true })).toThrow(ForbiddenError);
+
+    const badTenant = signJwt({ sub: 'u1', tenantId: 'bad:tenant', exp: Math.floor(Date.now() / 1000) + 60 }, secret);
+    expect(() => verifyJwt(badTenant, { secret })).toThrow(UnauthorizedError);
+
+    const apiId = verifyApiKey('k1', [{ key: 'k1', subject: 'svc', tenantId: 'globex' }]);
+    expect(apiId.tenantId).toBe('globex');
+  });
 });

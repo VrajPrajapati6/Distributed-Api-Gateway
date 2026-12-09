@@ -100,12 +100,13 @@ describe('TokenBucketLimiter', () => {
   it('derives bucket keys safely without trusting spoofed headers', () => {
     const spoofedIpCtx = makeContext({
       remoteAddress: '10.0.0.9',
-      headers: { 'x-forwarded-for': '198.51.100.77', 'x-api-key': 'spoofed-key' },
+      headers: { 'x-forwarded-for': '198.51.100.77', 'x-api-key': 'spoofed-key', 'x-tenant-id': 'spoofed-tenant' },
       routeId: 'users-api',
     });
 
     expect(buildRateLimitKey(spoofedIpCtx, 'ip', 'global')).toBe('global:ip:10.0.0.9');
     expect(buildRateLimitKey(spoofedIpCtx, 'apiKey', 'global')).toBe('global:ip:10.0.0.9');
+    expect(buildRateLimitKey(spoofedIpCtx, 'tenant', 'global')).toBe('global:ip:10.0.0.9');
     expect(buildRateLimitKey(spoofedIpCtx, 'route', 'route:users-api')).toBe('route:users-api:route:users-api');
 
     const verifiedApiCtx = makeContext({
@@ -114,6 +115,8 @@ describe('TokenBucketLimiter', () => {
       subject: 'client-1',
       scheme: 'apiKey',
     });
+    verifiedApiCtx.identity = { subject: 'client-1', tenantId: 'tenant-alpha', scheme: 'apiKey', roles: [], scopes: [] };
     expect(buildRateLimitKey(verifiedApiCtx, 'apiKey', 'route:orders-api')).toBe('route:orders-api:apikey:client-1');
+    expect(buildRateLimitKey(verifiedApiCtx, 'tenant', 'global')).toBe('global:tenant:tenant-alpha');
   });
 });

@@ -14,11 +14,14 @@ import {
   requestContextMiddleware,
   requestLoggerMiddleware,
   routeResolverMiddleware,
+  tenantConcurrencyMiddleware,
   timeoutMiddleware,
 } from '../middleware/core.js';
 import { AgentPool } from '../proxy/agentPool.js';
 import { HttpProxyClient, type UpstreamTransport } from '../proxy/httpProxy.js';
+import { HealthChecker } from '../traffic/healthChecker.js';
 import { LoadBalancer } from '../traffic/loadBalancer.js';
+import { TenantConcurrencyLimiter } from '../traffic/tenantLimiter.js';
 import { TokenBucketLimiter } from '../traffic/tokenBucket.js';
 import { StructuredLogger, type Logger } from '../utils/logger.js';
 
@@ -27,9 +30,11 @@ export interface GatewayServerOptions {
   logger?: Logger;
   registry?: StaticServiceRegistry;
   loadBalancer?: LoadBalancer;
+  healthChecker?: HealthChecker;
   agentPool?: AgentPool;
   transport?: UpstreamTransport;
   rateLimiter?: TokenBucketLimiter;
+  tenantLimiter?: TenantConcurrencyLimiter;
   routeStageMiddlewares?: MiddlewareInput[];
 }
 
@@ -38,27 +43,36 @@ export class GatewayServer {
   readonly logger: Logger;
   readonly registry: StaticServiceRegistry;
   readonly loadBalancer: LoadBalancer;
+  readonly healthChecker: HealthChecker;
   readonly router: Router;
   readonly agentPool: AgentPool;
   readonly transport: UpstreamTransport;
   readonly rateLimiter: TokenBucketLimiter;
+  readonly tenantLimiter: TenantConcurrencyLimiter;
   readonly pipeline: PipelineEngine;
 
   private readonly server: http.Server;
   private readonly activeRequests = new Set<Promise<void>>();
+  private running = false;
   private shuttingDown = false;
 
   constructor(options: GatewayServerOptions) {
     this.activeConfig = options.config;
     this.logger = options.logger ?? new StructuredLogger(this.activeConfig.server.logLevel, { component: 'api-gateway' });
+    const getConfig = () => this.activeConfig;
+
     this.registry = options.registry ?? new StaticServiceRegistry(this.activeConfig.services);
-    this.loadBalancer = options.loadBalancer ?? new LoadBalancer(this.registry, () => this.activeConfig.loadBalancing ?? 'round-robin');
+    this.loadBalancer = options.loadBalancer ?? new LoadBalancer(
+      this.registry,
+      () => this.activeConfig.loadBalancing ?? 'round-robin',
+      () => this.activeConfig.ewmaAlpha ?? 0.3
+    );
+    this.healthChecker = options.healthChecker ?? new HealthChecker(this.registry, () => this.activeConfig.healthCheck, this.logger);
     this.router = new Router(this.activeConfig.routes);
     this.agentPool = options.agentPool ?? new AgentPool();
     this.transport = options.transport ?? new HttpProxyClient(this.agentPool);
     this.rateLimiter = options.rateLimiter ?? new TokenBucketLimiter();
-
-    const getConfig = () => this.activeConfig;
+    this.tenantLimiter = options.tenantLimiter ?? new TenantConcurrencyLimiter();
 
     this.pipeline = new PipelineEngine()
       .use(requestContextMiddleware())
@@ -84,6 +98,7 @@ export class GatewayServer {
       .use(routeResolverMiddleware(this.router, this.loadBalancer))
       .use(authMiddleware(getConfig))
       .use(rateLimitMiddleware(getConfig, this.rateLimiter))
+      .use(tenantConcurrencyMiddleware(getConfig, this.tenantLimiter))
       .use(timeoutMiddleware(getConfig, this.loadBalancer));
 
     for (const custom of options.routeStageMiddlewares ?? []) this.pipeline.use(custom);
@@ -117,6 +132,7 @@ export class GatewayServer {
     this.registry.replaceServices(validated.services);
     this.activeConfig = validated;
     this.applyServerTimeouts(validated);
+    if (this.running) this.healthChecker.start();
     this.logger.info('Gateway configuration reloaded', {
       version: validated.version,
       routeCount: validated.routes.length,
@@ -132,6 +148,8 @@ export class GatewayServer {
         this.server.off('error', reject);
         const addr = this.server.address() as AddressInfo | null;
         const bound = { host: addr?.address ?? this.activeConfig.server.host, port: addr?.port ?? this.activeConfig.server.port };
+        this.running = true;
+        this.healthChecker.start();
         this.logger.info('API Gateway listening', { ...bound, version: this.activeConfig.version, routeCount: this.activeConfig.routes.length });
         resolve(bound);
       });
@@ -141,6 +159,8 @@ export class GatewayServer {
   async stop(): Promise<void> {
     if (this.shuttingDown) return;
     this.shuttingDown = true;
+    this.running = false;
+    this.healthChecker.stop();
     this.logger.info('Shutting down API Gateway', { inFlightRequests: this.activeRequests.size });
 
     const closed = new Promise<void>((resolve) => this.server.close(() => resolve()));

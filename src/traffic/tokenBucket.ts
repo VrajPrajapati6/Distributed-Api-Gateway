@@ -79,6 +79,7 @@ export class TokenBucketLimiter {
 
 export function buildRateLimitKey(ctx: RequestContext, strategy: RateLimitStrategy, scopePrefix: string): string {
   if (strategy === 'route') return `${scopePrefix}:route:${ctx.route?.config.id ?? ctx.url.pathname}`;
+  if (strategy === 'tenant' && ctx.identity?.tenantId) return `${scopePrefix}:tenant:${ctx.identity.tenantId}`;
   if (strategy === 'apiKey' && ctx.identity?.scheme === 'apiKey') return `${scopePrefix}:apikey:${ctx.identity.subject}`;
   return `${scopePrefix}:ip:${ctx.clientIp}`;
 }

@@ -120,5 +120,35 @@ describe('LoadBalancer', () => {
       registry.setInstanceHealth('orders', 'C', false);
       expect(() => lb.selectInstance('orders')).toThrow(ServiceUnavailableError);
     });
+
+    it('tracks EWMA latency and breaks activeConnections ties using lowest EWMA latency', () => {
+      const registry = createRegistry('least-connections');
+      const lb = new LoadBalancer(registry, () => 'least-connections', () => 0.5);
+      const [instA, instB, instC] = registry.getService('orders')!.instances;
+
+      // Initial sample sets EWMA directly; subsequent samples apply alpha=0.5
+      lb.recordLatency(instA!, 100);
+      expect(instA!.ewmaLatencyMs).toBe(100);
+      lb.recordLatency(instA!, 40);
+      expect(instA!.ewmaLatencyMs).toBe(70); // 0.5*40 + 0.5*100
+
+      lb.recordLatency(instB!, 20);
+      lb.recordLatency(instC!, 50);
+
+      // Equal activeConnections (0,0,0) -> lowest EWMA (B: 20ms) wins
+      const first = lb.selectInstance('orders');
+      expect(first.id).toBe('B');
+      // Next: A(0 conn, 70ms) vs C(0 conn, 50ms) -> C wins over A even though B has 1 conn
+      const second = lb.selectInstance('orders');
+      expect(second.id).toBe('C');
+
+      lb.releaseInstance(first);
+      lb.releaseInstance(second);
+
+      // Equal EWMA preserves deterministic registration order (A before C)
+      instC!.ewmaLatencyMs = 70;
+      instB!.ewmaLatencyMs = 70;
+      expect(lb.selectInstance('orders').id).toBe('A');
+    });
   });
 });

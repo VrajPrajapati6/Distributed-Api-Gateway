@@ -3,6 +3,7 @@ import type { LogLevel } from '../utils/logger.js';
 import type {
   ApiKeyConfig,
   GatewayConfig,
+  HealthCheckConfig,
   LoadBalancingStrategy,
   RateLimitConfig,
   RateLimitStrategy,
@@ -83,8 +84,25 @@ export function applyEnvOverrides(
   }
 
   const loadBalancing = (env.GATEWAY_LOAD_BALANCING as LoadBalancingStrategy | undefined) ?? input.loadBalancing;
+  const ewmaAlpha = env.GATEWAY_EWMA_ALPHA !== undefined ? Number(env.GATEWAY_EWMA_ALPHA) : input.ewmaAlpha;
 
-  return { ...input, loadBalancing, server, security, rateLimit };
+  let healthCheck = input.healthCheck ? { ...input.healthCheck } : undefined;
+  if (
+    env.GATEWAY_HEALTH_CHECK_ENABLED !== undefined ||
+    env.GATEWAY_HEALTH_CHECK_INTERVAL_MS !== undefined ||
+    env.GATEWAY_HEALTH_CHECK_TIMEOUT_MS !== undefined
+  ) {
+    healthCheck = {
+      ...(healthCheck ?? {}),
+      enabled: env.GATEWAY_HEALTH_CHECK_ENABLED !== undefined
+        ? env.GATEWAY_HEALTH_CHECK_ENABLED === 'true'
+        : (healthCheck?.enabled ?? true),
+      ...(env.GATEWAY_HEALTH_CHECK_INTERVAL_MS !== undefined && { intervalMs: Number(env.GATEWAY_HEALTH_CHECK_INTERVAL_MS) }),
+      ...(env.GATEWAY_HEALTH_CHECK_TIMEOUT_MS !== undefined && { timeoutMs: Number(env.GATEWAY_HEALTH_CHECK_TIMEOUT_MS) }),
+    };
+  }
+
+  return { ...input, loadBalancing, ewmaAlpha, healthCheck, server, security, rateLimit };
 }
 
 export function validateGatewayConfig(input: GatewayConfigInput): GatewayConfig {
@@ -105,6 +123,20 @@ export function validateGatewayConfig(input: GatewayConfigInput): GatewayConfig 
   }
   if (input.rateLimit) validateRateLimit(input.rateLimit, 'rateLimit');
   if (input.loadBalancing !== undefined) validateLoadBalancing(input.loadBalancing, 'loadBalancing');
+  if (input.ewmaAlpha !== undefined && (typeof input.ewmaAlpha !== 'number' || !Number.isFinite(input.ewmaAlpha) || input.ewmaAlpha <= 0 || input.ewmaAlpha > 1)) {
+    throw new Error('Invalid config: ewmaAlpha must be in (0, 1]');
+  }
+  if (input.healthCheck) validateHealthCheck(input.healthCheck);
+  if (input.defaultTenantMaxConcurrentRequests !== undefined) {
+    assertPositiveInt(input.defaultTenantMaxConcurrentRequests, 'defaultTenantMaxConcurrentRequests');
+  }
+  for (const [tenantId, policy] of Object.entries(input.tenants ?? {})) {
+    if (!tenantId.trim()) throw new Error('Invalid config: tenant id must be non-empty');
+    if (policy.rateLimit) validateRateLimit(policy.rateLimit, `tenants.${tenantId}.rateLimit`);
+    if (policy.maxConcurrentRequests !== undefined) {
+      assertPositiveInt(policy.maxConcurrentRequests, `tenants.${tenantId}.maxConcurrentRequests`);
+    }
+  }
 
   if (!input.services || typeof input.services !== 'object') throw new Error('Invalid config: services map is required');
   const services: Record<string, ServiceConfig> = {};
@@ -123,6 +155,9 @@ export function validateGatewayConfig(input: GatewayConfigInput): GatewayConfig 
     }
     if (svc.timeoutMs !== undefined) assertPositive(svc.timeoutMs, `services.${name}.timeoutMs`);
     if (svc.connectTimeoutMs !== undefined) assertPositive(svc.connectTimeoutMs, `services.${name}.connectTimeoutMs`);
+    if (svc.healthCheckPath !== undefined && !svc.healthCheckPath.startsWith('/')) {
+      throw new Error(`Invalid config: services.${name}.healthCheckPath must start with "/"`);
+    }
     if (svc.loadBalancing !== undefined) validateLoadBalancing(svc.loadBalancing, `services.${name}.loadBalancing`);
     services[key] = { ...svc, name };
   }
@@ -142,16 +177,35 @@ export function validateGatewayConfig(input: GatewayConfigInput): GatewayConfig 
   return {
     version: input.version ?? '1.0.0',
     loadBalancing: input.loadBalancing ?? 'round-robin',
+    ewmaAlpha: input.ewmaAlpha ?? 0.3,
+    healthCheck: input.healthCheck,
     server,
     security: input.security,
     rateLimit: input.rateLimit,
+    defaultTenantMaxConcurrentRequests: input.defaultTenantMaxConcurrentRequests,
+    tenants: input.tenants,
     services,
     routes,
   };
 }
 
-const VALID_STRATEGIES = new Set<RateLimitStrategy>(['ip', 'apiKey', 'route']);
+const VALID_STRATEGIES = new Set<RateLimitStrategy>(['ip', 'apiKey', 'route', 'tenant']);
 const VALID_LB_STRATEGIES = new Set<LoadBalancingStrategy>(['round-robin', 'least-connections']);
+
+function validateHealthCheck(cfg: HealthCheckConfig): void {
+  if (typeof cfg.enabled !== 'boolean') throw new Error('Invalid config: healthCheck.enabled must be a boolean');
+  if (cfg.path !== undefined && !cfg.path.startsWith('/')) throw new Error('Invalid config: healthCheck.path must start with "/"');
+  if (cfg.intervalMs !== undefined) assertPositive(cfg.intervalMs, 'healthCheck.intervalMs');
+  if (cfg.timeoutMs !== undefined) assertPositive(cfg.timeoutMs, 'healthCheck.timeoutMs');
+  if (cfg.failureThreshold !== undefined) assertPositiveInt(cfg.failureThreshold, 'healthCheck.failureThreshold');
+  if (cfg.recoveryThreshold !== undefined) assertPositiveInt(cfg.recoveryThreshold, 'healthCheck.recoveryThreshold');
+}
+
+function assertPositiveInt(value: number, label: string): void {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
+    throw new Error(`Invalid config: ${label} must be a positive integer`);
+  }
+}
 
 function validateLoadBalancing(strategy: LoadBalancingStrategy, label: string): void {
   if (!VALID_LB_STRATEGIES.has(strategy)) {

@@ -5,6 +5,7 @@ import { ForbiddenError, UnauthorizedError } from '../core/errors.js';
 
 export interface AuthIdentity {
   readonly subject: string;
+  readonly tenantId?: string;
   readonly scheme: 'jwt' | 'apiKey';
   readonly roles: readonly string[];
   readonly scopes: readonly string[];
@@ -52,6 +53,7 @@ export function verifyJwt(token: string, config: JwtConfig, nowSec = Math.floor(
 
   const subject = typeof payload.sub === 'string' && payload.sub ? payload.sub : '';
   if (!subject) throw new UnauthorizedError('JWT token is missing subject');
+  const tenantId = normalizeTenantId(payload.tenantId);
 
   const roles = Array.isArray(payload.roles) ? payload.roles.filter((r): r is string => typeof r === 'string') : [];
   const scopes = typeof payload.scope === 'string'
@@ -60,7 +62,7 @@ export function verifyJwt(token: string, config: JwtConfig, nowSec = Math.floor(
       ? payload.scopes.filter((s): s is string => typeof s === 'string')
       : [];
 
-  return { subject, scheme: 'jwt', roles, scopes, claims: payload };
+  return { subject, tenantId, scheme: 'jwt', roles, scopes, claims: payload };
 }
 
 /** Utility used in tests and local CLI demos to mint HS256 JWTs without external deps. */
@@ -82,6 +84,7 @@ export function verifyApiKey(rawKey: string, keys: readonly ApiKeyConfig[], nowM
 
   return {
     subject: matched.subject,
+    tenantId: normalizeTenantId(matched.tenantId),
     scheme: 'apiKey',
     roles: matched.roles ?? [],
     scopes: matched.scopes ?? [],
@@ -114,6 +117,9 @@ export function authenticateRequest(
 
 /** Enforces least-privilege RBAC roles and scopes after authentication succeeds. */
 export function authorizeIdentity(identity: AuthIdentity, policy: RouteAuthPolicy): void {
+  if (policy.requireTenant && !identity.tenantId) {
+    throw new ForbiddenError('Verified tenant identity is required');
+  }
   if (policy.roles && policy.roles.length > 0) {
     const hasRole = policy.roles.some((role) => identity.roles.includes(role));
     if (!hasRole) {
@@ -147,3 +153,13 @@ function extractApiKey(headers: IncomingHttpHeaders): string | undefined {
 }
 
 const sha256 = (value: string): Buffer => createHash('sha256').update(value).digest();
+
+function normalizeTenantId(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'string') throw new UnauthorizedError('Invalid tenant identifier');
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 128 || /[\r\n\0:]/.test(trimmed)) {
+    throw new UnauthorizedError('Invalid tenant identifier');
+  }
+  return trimmed;
+}

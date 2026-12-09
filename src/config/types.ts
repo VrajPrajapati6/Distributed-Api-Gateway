@@ -25,10 +25,20 @@ export interface UpstreamInstanceConfig {
 
 export type LoadBalancingStrategy = 'round-robin' | 'least-connections';
 
+export interface HealthCheckConfig {
+  enabled: boolean;
+  path?: string;
+  intervalMs?: number;
+  timeoutMs?: number;
+  failureThreshold?: number;
+  recoveryThreshold?: number;
+}
+
 export interface ServiceConfig {
   name: string;
   instances: UpstreamInstanceConfig[];
   loadBalancing?: LoadBalancingStrategy;
+  healthCheckPath?: string;
   timeoutMs?: number;
   connectTimeoutMs?: number;
   preserveHostHeader?: boolean;
@@ -45,6 +55,7 @@ export interface JwtConfig {
 export interface ApiKeyConfig {
   key: string;
   subject: string;
+  tenantId?: string;
   roles?: string[];
   scopes?: string[];
   expiresAt?: string;
@@ -55,7 +66,7 @@ export interface SecurityConfig {
   apiKeys?: ApiKeyConfig[];
 }
 
-export type RateLimitStrategy = 'ip' | 'apiKey' | 'route';
+export type RateLimitStrategy = 'ip' | 'apiKey' | 'route' | 'tenant';
 
 export interface RateLimitConfig {
   enabled: boolean;
@@ -64,8 +75,14 @@ export interface RateLimitConfig {
   strategy: RateLimitStrategy;
 }
 
+export interface TenantPolicyConfig {
+  rateLimit?: RateLimitConfig;
+  maxConcurrentRequests?: number;
+}
+
 export interface RouteAuthPolicy {
   required?: boolean;
+  requireTenant?: boolean;
   schemes?: Array<'jwt' | 'apiKey'>;
   roles?: string[];
   scopes?: string[];
@@ -89,9 +106,13 @@ export interface RouteConfig {
 export interface GatewayConfig {
   version?: string;
   loadBalancing?: LoadBalancingStrategy;
+  ewmaAlpha?: number;
+  healthCheck?: HealthCheckConfig;
   server: ServerConfig;
   security?: SecurityConfig;
   rateLimit?: RateLimitConfig;
+  defaultTenantMaxConcurrentRequests?: number;
+  tenants?: Record<string, TenantPolicyConfig>;
   services: Record<string, ServiceConfig>;
   routes: RouteConfig[];
 }

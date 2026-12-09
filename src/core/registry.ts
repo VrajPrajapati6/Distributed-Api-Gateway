@@ -8,6 +8,7 @@ export interface UpstreamInstance {
   readonly url: URL;
   healthy: boolean;
   activeConnections: number;
+  ewmaLatencyMs?: number;
   readonly metadata?: Record<string, unknown>;
 }
 
@@ -15,6 +16,7 @@ export interface RegisteredService {
   readonly name: string;
   readonly instances: UpstreamInstance[];
   readonly loadBalancing?: LoadBalancingStrategy;
+  readonly healthCheckPath?: string;
   readonly timeoutMs?: number;
   readonly connectTimeoutMs?: number;
   readonly preserveHostHeader: boolean;
@@ -24,6 +26,7 @@ export interface RegisteredService {
 export interface UpstreamSelector {
   selectInstance(serviceName: string, ctx: RequestContext): UpstreamInstance;
   releaseInstance?(instance: UpstreamInstance): void;
+  recordLatency?(instance: UpstreamInstance, latencyMs: number): void;
   getService(serviceName: string): RegisteredService | undefined;
 }
 
@@ -47,6 +50,7 @@ export class StaticServiceRegistry implements UpstreamSelector {
         metadata: inst.metadata,
       })),
       loadBalancing: config.loadBalancing,
+      healthCheckPath: config.healthCheckPath,
       timeoutMs: config.timeoutMs,
       connectTimeoutMs: config.connectTimeoutMs,
       preserveHostHeader: config.preserveHostHeader ?? false,

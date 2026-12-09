@@ -89,4 +89,21 @@ describe('Configuration & Service Registry', () => {
       })
     ).toThrow(/loadBalancing/);
   });
+
+  it('validates ewmaAlpha, healthCheck, and tenant limit configurations', () => {
+    expect(() => validateGatewayConfig({ ...baseInput, ewmaAlpha: 0 })).toThrow(/ewmaAlpha/);
+    expect(() => validateGatewayConfig({ ...baseInput, ewmaAlpha: 1.5 })).toThrow(/ewmaAlpha/);
+    expect(() =>
+      validateGatewayConfig({
+        ...baseInput,
+        healthCheck: { enabled: true, failureThreshold: 0 },
+      })
+    ).toThrow(/failureThreshold/);
+    expect(() =>
+      validateGatewayConfig({
+        ...baseInput,
+        tenants: { acme: { maxConcurrentRequests: 0 } },
+      })
+    ).toThrow(/maxConcurrentRequests/);
+  });
 });

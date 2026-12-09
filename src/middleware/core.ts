@@ -13,6 +13,7 @@ import type { UpstreamSelector } from '../core/registry.js';
 import type { Router } from '../core/router.js';
 import type { UpstreamTransport } from '../proxy/httpProxy.js';
 import { authenticateRequest, authorizeIdentity } from '../security/auth.js';
+import type { TenantConcurrencyLimiter } from '../traffic/tenantLimiter.js';
 import { buildRateLimitKey, type TokenBucketLimiter } from '../traffic/tokenBucket.js';
 import type { Logger } from '../utils/logger.js';
 
@@ -48,6 +49,7 @@ export function requestLoggerMiddleware(logger: Logger): Middleware {
           service: ctx.upstream?.serviceName,
           instanceId: ctx.upstream?.id,
           subject: ctx.identity?.subject,
+          tenantId: ctx.identity?.tenantId,
           shortCircuited: ctx.shortCircuited,
           aborted: ctx.abortController.signal.aborted,
         };
@@ -149,18 +151,24 @@ export function authMiddleware(getConfig: () => GatewayConfig): Middleware {
   };
 }
 
-/** Applies Token Bucket rate limiting using route policy or global fallback before upstream forwarding. */
+/** Applies Token Bucket rate limiting using route, tenant, or global policy before forwarding. */
 export function rateLimitMiddleware(getConfig: () => GatewayConfig, limiter: TokenBucketLimiter): Middleware {
   return {
     name: 'rateLimit',
     async handle(ctx, next) {
-      const policy = ctx.route?.config.rateLimit ?? getConfig().rateLimit;
+      const routePolicy = ctx.route?.config.rateLimit;
+      const tenantId = ctx.identity?.tenantId;
+      const tenantPolicy = tenantId ? getConfig().tenants?.[tenantId]?.rateLimit : undefined;
+      const policy = routePolicy
+        ? (routePolicy.strategy === 'tenant' && tenantPolicy ? tenantPolicy : routePolicy)
+        : (tenantPolicy ?? getConfig().rateLimit);
+
       if (!policy?.enabled) {
         await next();
         return;
       }
 
-      const scopePrefix = ctx.route?.config.rateLimit ? `route:${ctx.route.config.id}` : 'global';
+      const scopePrefix = routePolicy ? `route:${ctx.route!.config.id}` : 'global';
       const key = buildRateLimitKey(ctx, policy.strategy, scopePrefix);
       const decision = limiter.consume(key, policy);
 
@@ -173,10 +181,52 @@ export function rateLimitMiddleware(getConfig: () => GatewayConfig, limiter: Tok
         throw new TooManyRequestsError(decision.retryAfterSeconds, 'Rate limit exceeded', {
           strategy: policy.strategy,
           routeId: ctx.route?.config.id,
+          tenantId,
         });
       }
 
       await next();
+    },
+  };
+}
+
+/** Enforces per-tenant maximum concurrent in-flight requests with guaranteed release. */
+export function tenantConcurrencyMiddleware(
+  getConfig: () => GatewayConfig,
+  limiter: TenantConcurrencyLimiter
+): Middleware {
+  return {
+    name: 'tenantConcurrency',
+    async handle(ctx, next) {
+      const tenantId = ctx.identity?.tenantId;
+      if (!tenantId) {
+        await next();
+        return;
+      }
+
+      const cfg = getConfig();
+      const limit = cfg.tenants?.[tenantId]?.maxConcurrentRequests ?? cfg.defaultTenantMaxConcurrentRequests;
+      if (limit === undefined) {
+        await next();
+        return;
+      }
+
+      if (!limiter.tryAcquire(tenantId, limit)) {
+        throw new TooManyRequestsError(1, `Tenant "${tenantId}" exceeded concurrent request limit (${limit})`, {
+          tenantId,
+          maxConcurrentRequests: limit,
+        });
+      }
+
+      let released = false;
+      try {
+        await next();
+      } finally {
+        if (!released) {
+          released = true;
+          limiter.release(tenantId);
+        }
+      }
     },
   };
 }
@@ -217,6 +267,7 @@ export function proxyHandlerMiddleware(
         throw new ServiceUnavailableError('No upstream target resolved for request');
       }
       const service = selector.getService(ctx.route.config.service);
+      const startedAt = performance.now();
       await transport.forward(ctx, {
         target: ctx.upstream,
         upstreamPath: ctx.upstreamPath,
@@ -224,6 +275,7 @@ export function proxyHandlerMiddleware(
         connectTimeoutMs: service?.connectTimeoutMs ?? getConfig().server.connectTimeoutMs,
         connectionPool: service?.connectionPool,
       });
+      selector.recordLatency?.(ctx.upstream, performance.now() - startedAt);
     },
   };
 }

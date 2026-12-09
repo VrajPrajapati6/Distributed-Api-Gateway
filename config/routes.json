@@ -1,6 +1,15 @@
 {
   "version": "1.0.0",
   "loadBalancing": "round-robin",
+  "ewmaAlpha": 0.3,
+  "healthCheck": {
+    "enabled": true,
+    "path": "/health",
+    "intervalMs": 5000,
+    "timeoutMs": 1000,
+    "failureThreshold": 3,
+    "recoveryThreshold": 2
+  },
   "server": {
     "host": "127.0.0.1",
     "port": 8080,
@@ -20,10 +29,18 @@
       {
         "key": "dev-service-key-1",
         "subject": "internal-checkout-client",
+        "tenantId": "tenant-default",
         "roles": ["customer", "service"],
         "scopes": ["orders:write", "payments:write"]
       }
     ]
+  },
+  "defaultTenantMaxConcurrentRequests": 25,
+  "tenants": {
+    "tenant-default": {
+      "maxConcurrentRequests": 25,
+      "rateLimit": { "enabled": true, "capacity": 60, "refillRate": 10, "strategy": "tenant" }
+    }
   },
   "rateLimit": {
     "enabled": true,
