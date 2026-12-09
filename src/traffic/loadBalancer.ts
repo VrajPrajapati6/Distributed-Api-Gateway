@@ -54,4 +54,15 @@ export class LoadBalancer implements UpstreamSelector {
     return undefined;
   }
 
+  private selectLeastConnections(instances: readonly UpstreamInstance[]): UpstreamInstance | undefined {
+    let best: UpstreamInstance | undefined;
+    for (const candidate of instances) {
+      if (!candidate.healthy) continue;
+      // Strict `<` breaks ties deterministically by registration order.
+      if (!best || candidate.activeConnections < best.activeConnections) {
+        best = candidate;
+      }
+    }
+    return best;
+  }
 }
