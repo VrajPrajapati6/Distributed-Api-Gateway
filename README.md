@@ -22,10 +22,10 @@ Part 1 establishes the **Gateway Core Engine** across seven foundational enginee
 7. **Concurrency, Timeouts & Resource Management** — Non-blocking asynchronous I/O, backpressure via `stream.pipe`, `AbortController` disconnect/timeout propagation, connection timeouts (`connectTimeoutMs`), isolated per-request error boundaries, and graceful connection draining on shutdown.
 
 ### Scope & Limitations (Intentional Boundaries)
-Part 1 + Section 2.1 intentionally **do not** implement later-phase features:
-- No Sliding Window / Fixed Window / Leaky Bucket / GCRA rate limiters, Load Balancing algorithms, or Multi-Tenant Deficit Round Robin scheduling (remaining Part 2 modules).
+Part 1 + Section 2.1–2.2 intentionally **do not** implement later-phase features:
+- No Sliding Window / Fixed Window / Leaky Bucket / GCRA rate limiters, Weighted/P2C/Consistent-Hashing load balancers, or Multi-Tenant Deficit Round Robin scheduling (remaining Part 2 modules).
 - No In-Memory LRU Cache, Single-Flight coalescing, or Circuit Breaker state machines (Part 3).
-- No Redis, PostgreSQL, or multi-gateway distributed rate limiting/coordination (Part 4).
+- No Redis, PostgreSQL, or multi-gateway distributed coordination (Part 4).
 - No Prometheus/Grafana/OpenTelemetry exporters or Docker deployment (Part 5).
 
 ---
@@ -53,7 +53,8 @@ flowchart TD
     end
 
     MW5 --> Router["Router (Exact / :param / Prefix / Wildcard)"]
-    MW5 --> Registry["StaticServiceRegistry (UpstreamSelector)"]
+    MW5 --> LoadBalancer["LoadBalancer (Round Robin / Least Connections)"]
+    LoadBalancer --> Registry["StaticServiceRegistry (Health & Instances)"]
     MW6 --> Auth["Security Module (verifyJwt / verifyApiKey / authorizeIdentity)"]
     MW7 --> Limiter["TokenBucketLimiter (src/traffic/tokenBucket.ts)"]
     MW10 --> Transport["HttpProxyClient (UpstreamTransport)"]
@@ -294,6 +295,36 @@ sequenceDiagram
 - **Concurrency & Memory Bounds:** `TokenBucketLimiter.consume()` is synchronous (atomic within a single Node.js event loop, though not cross-process/distributed). `Map` insertion order acts as an $O(1)$ LRU index to evict idle buckets (`idleTtlMs`) and cap total buckets (`maxBuckets`).
 - **Configuration:** Configured globally (`rateLimit`) or per route (`routes[].rateLimit`) with `{ enabled, capacity, refillRate, strategy }`.
 
+### 8. Load Balancing Engine (`src/traffic/loadBalancer.ts`, `src/core/registry.ts`, `src/middleware/core.ts`)
+- **Why Load Balancing Is Needed:** Distributing traffic across multiple instances of a service avoids overloading a single instance and enables routing around unhealthy backends.
+- **Round Robin (`round-robin`):** Maintains a per-service circular cursor (`rrIndex`). Each call scans from the cursor modulo `instances.length`, picks the next `healthy` instance, and advances the cursor—skipping unhealthy instances and safely handling instance-list size changes (`A -> B -> C -> A -> B -> C`).
+- **Least Connections (`least-connections`):** Scans healthy instances and selects the one with the lowest `activeConnections` count (breaking ties deterministically by registration order).
+- **Active Connection Tracking:** `activeConnections` counts in-flight gateway requests—not HTTP `Agent` TCP sockets. `LoadBalancer.selectInstance()` increments `activeConnections` when assigning a request in `routeResolverMiddleware`, and a once-guarded `finally` block calls `LoadBalancer.releaseInstance()` when the request completes or fails (including `502`, `504`, client disconnect `499`, and streaming errors), clamping at `0`.
+- **Health Filtering & 503:** Unhealthy instances (`healthy === false`) are skipped by both strategies. If no healthy instance exists, `ServiceUnavailableError` returns HTTP `503`.
+- **Strategy Selection & Configuration:** Set globally via `loadBalancing` (or `GATEWAY_LOAD_BALANCING`, default `'round-robin'`) and overridden per service via `services.<name>.loadBalancing`. Invalid strategy names fail validation at startup/reload.
+
+Example configuration with multiple instances:
+```json
+{
+  "loadBalancing": "least-connections",
+  "services": {
+    "order-service": {
+      "name": "order-service",
+      "loadBalancing": "round-robin",
+      "instances": [
+        { "id": "order-1", "url": "http://127.0.0.1:4002" },
+        { "id": "order-2", "url": "http://127.0.0.1:4102" },
+        { "id": "order-3", "url": "http://127.0.0.1:4202" }
+      ]
+    }
+  }
+}
+```
+
+Example distribution (`order-1`, `order-2`, `order-3` all healthy):
+- `round-robin`: `Req 1 -> order-1`, `Req 2 -> order-2`, `Req 3 -> order-3`, `Req 4 -> order-1`.
+- `least-connections` (if `order-1` has 2 active requests, `order-2` has 0, `order-3` has 1): next request goes to `order-2`.
+
 ---
 
 ## F. CS Fundamentals and System Design Mapping
@@ -356,6 +387,7 @@ API-Infra/
 │   ├── security/
 │   │   └── auth.ts                     # HS256 JWT verifier, SHA-256 API key verifier, RBAC
 │   ├── traffic/
+│   │   ├── loadBalancer.ts             # Round Robin & Least Connections + active connection tracking
 │   │   └── tokenBucket.ts              # TokenBucketLimiter (lazy refill, LRU/idle eviction, key builder)
 │   ├── utils/
 │   │   └── logger.ts                   # Structured JSON logger
@@ -365,12 +397,14 @@ API-Infra/
     │   ├── auth.test.ts                # JWT, API key, expiration, and 401 vs 403 RBAC tests
     │   ├── config.test.ts              # Env overrides, validation, and dynamic registry tests
     │   ├── headers.test.ts             # Hop-by-hop stripping, Host, X-Forwarded-*, Via tests
+    │   ├── loadBalancer.test.ts        # Round Robin, Least Connections, health filter, active counts
     │   ├── pipeline.test.ts            # Onion ordering, short-circuit, error propagation, double-next
     │   ├── router.test.ts              # Priority ranking, params, wildcards, 405, dynamic routes
     │   └── tokenBucket.test.ts         # Token refill, capacity cap, Retry-After, eviction, key isolation
     └── integration/
         ├── testHarness.ts              # Ephemeral-port gateway + 5-service test harness
         ├── gateway.test.ts             # Health, CRUD methods across all 5 services, custom middleware
+        ├── loadBalancer.test.ts        # Multi-instance RR/LC routing, 503 failover, failure count cleanup
         ├── rateLimit.test.ts           # Live 429 enforcement, RateLimit-*/Retry-After, backend bypass check
         ├── security.test.ts            # Live 401/403/200 JWT & API key, param route, runtime reloadConfig
         ├── streaming.test.ts           # Chunked response, 1 MB streaming body, client abort propagation
@@ -410,6 +444,7 @@ npm run build
 | `GATEWAY_RATE_LIMIT_CAPACITY` | Global bucket capacity (max tokens) | `60` |
 | `GATEWAY_RATE_LIMIT_REFILL_RATE` | Global refill rate (tokens/sec) | `10` |
 | `GATEWAY_RATE_LIMIT_STRATEGY` | `ip`, `apiKey`, or `route` | `ip` |
+| `GATEWAY_LOAD_BALANCING` | `round-robin` or `least-connections` | `round-robin` |
 
 ### Running Locally (Two Terminals)
 1. Start the five lightweight backend services (`:4001`–`:4005`):
@@ -470,14 +505,16 @@ npx vitest run tests/integration  # Run real-HTTP integration tests only
 ```
 
 ### Verified Scenarios
-- **Unit Tests (6 files, 23 tests):**
+- **Unit Tests (7 files, 29 tests):**
+  - `loadBalancer.test.ts`: Round Robin wrap-around, unhealthy skip/recovery, list shrink safety, `503` on zero healthy, Least Connections selection, tie-breaking, clamp at `0`.
   - `tokenBucket.test.ts`: Token consumption, empty rejection, monotonic refill, capacity cap, `Retry-After` math, idle/LRU eviction, safe key derivation (`ip`, `apiKey`, `route`).
   - `router.test.ts`: Exact > `:param` > prefix > `*` wildcard specificity, boundary safety, `405` allowed methods, runtime registration/unregistration, path rewriting.
   - `auth.test.ts`: HS256 JWT validation, `exp`/`iss`/`aud`, tampered signatures, SHA-256 API key validation + expiration, `401` vs `403` RBAC separation.
-  - `config.test.ts`: `GATEWAY_*` env overrides, validation (including `rateLimit` bounds), instance health toggle, deregistration.
+  - `config.test.ts`: `GATEWAY_*` env overrides, validation (including `rateLimit` and `loadBalancing`), instance health toggle, deregistration.
   - `headers.test.ts`: Standard + `Connection`-nominated hop-by-hop stripping, `Host` preservation, `X-Forwarded-*`, `Via`, correlation IDs.
   - `pipeline.test.ts`: Onion execution order, short-circuiting with outer unwinding, error propagation, double-`next()` guard.
-- **Integration Tests (6 files, 19 real-socket HTTP tests):**
+- **Integration Tests (7 files, 22 real-socket HTTP tests):**
+  - `loadBalancer.test.ts`: Live Round Robin (`A->B->C`), unhealthy failover + `503`, concurrent Least Connections distribution, strategy switching via `reloadConfig()`, zero leaked counts across `502`/`504`/abort/stream errors.
   - `rateLimit.test.ts`: `RateLimit-Limit`/`RateLimit-Remaining` headers, `429` + `Retry-After`, backend call count verification on `429`, monotonic refill, independent per-API-Key and per-route buckets, disabled pass-through.
   - `gateway.test.ts`: `/_gateway/health`, `GET`/`POST`/`PUT`/`PATCH`/`DELETE` across all 5 services, custom middleware short-circuiting.
   - `security.test.ts`: Live `401`/`403`/`200` with JWT & API key, `X-Auth-Subject`/`X-Auth-Roles` propagation, parameterized `/api/users/:id`, invalid vs valid runtime `reloadConfig()`.
@@ -485,9 +522,9 @@ npx vitest run tests/integration  # Run real-HTTP integration tests only
   - `failures.test.ts`: `404` route miss, `405` `Allow` header, upstream `500` passthrough, `504` timeout, `502` dead backend isolation while other routes stay healthy.
   - `concurrency.test.ts`: 150 concurrent mixed-service requests with unique correlation IDs and verified `AgentPool` keep-alive socket reuse.
 
-### Known Limitations (Part 1)
+### Known Limitations
 - JWT verification supports `HS256` symmetric secrets; asymmetric `RS256`/JWKS support is not included yet.
-- `StaticServiceRegistry` selects the first healthy instance; multi-instance distribution and active health probing arrive in Part 2.
+- `StaticServiceRegistry` maintains instance health flags manually (`setInstanceHealth`); active/passive health probing and circuit breakers belong to later phases.
 - Route configuration is loaded from JSON/env and reloaded in memory via `reloadConfig()`; persistent versioned storage belongs to Part 4 (PostgreSQL).
 
 ---

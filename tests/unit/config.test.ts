@@ -62,4 +62,31 @@ describe('Configuration & Service Registry', () => {
       })
     ).toThrow(/strategy/);
   });
+
+  it('defaults loadBalancing to round-robin, supports env override, and rejects invalid strategies', () => {
+    const defaults = validateGatewayConfig(baseInput);
+    expect(defaults.loadBalancing).toBe('round-robin');
+
+    const envOverridden = validateGatewayConfig(
+      applyEnvOverrides(baseInput, { GATEWAY_LOAD_BALANCING: 'least-connections' })
+    );
+    expect(envOverridden.loadBalancing).toBe('least-connections');
+
+    expect(() =>
+      validateGatewayConfig({ ...baseInput, loadBalancing: 'random' as never })
+    ).toThrow(/loadBalancing/);
+
+    expect(() =>
+      validateGatewayConfig({
+        ...baseInput,
+        services: {
+          'user-service': {
+            name: 'user-service',
+            loadBalancing: 'weighted' as never,
+            instances: [{ id: 'u1', url: 'http://127.0.0.1:4001' }],
+          },
+        },
+      })
+    ).toThrow(/loadBalancing/);
+  });
 });

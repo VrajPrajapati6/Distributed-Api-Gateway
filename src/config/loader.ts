@@ -1,6 +1,16 @@
 import { readFile } from 'node:fs/promises';
 import type { LogLevel } from '../utils/logger.js';
-import type { ApiKeyConfig, GatewayConfig, RateLimitConfig, RateLimitStrategy, RouteConfig, SecurityConfig, ServerConfig, ServiceConfig } from './types.js';
+import type {
+  ApiKeyConfig,
+  GatewayConfig,
+  LoadBalancingStrategy,
+  RateLimitConfig,
+  RateLimitStrategy,
+  RouteConfig,
+  SecurityConfig,
+  ServerConfig,
+  ServiceConfig,
+} from './types.js';
 
 const DEFAULTS: ServerConfig = {
   host: '127.0.0.1',
@@ -72,7 +82,9 @@ export function applyEnvOverrides(
     };
   }
 
-  return { ...input, server, security, rateLimit };
+  const loadBalancing = (env.GATEWAY_LOAD_BALANCING as LoadBalancingStrategy | undefined) ?? input.loadBalancing;
+
+  return { ...input, loadBalancing, server, security, rateLimit };
 }
 
 export function validateGatewayConfig(input: GatewayConfigInput): GatewayConfig {
@@ -92,6 +104,7 @@ export function validateGatewayConfig(input: GatewayConfigInput): GatewayConfig 
     if (!entry.key || !entry.subject) throw new Error('Invalid config: apiKeys entries require key and subject');
   }
   if (input.rateLimit) validateRateLimit(input.rateLimit, 'rateLimit');
+  if (input.loadBalancing !== undefined) validateLoadBalancing(input.loadBalancing, 'loadBalancing');
 
   if (!input.services || typeof input.services !== 'object') throw new Error('Invalid config: services map is required');
   const services: Record<string, ServiceConfig> = {};
@@ -110,6 +123,7 @@ export function validateGatewayConfig(input: GatewayConfigInput): GatewayConfig 
     }
     if (svc.timeoutMs !== undefined) assertPositive(svc.timeoutMs, `services.${name}.timeoutMs`);
     if (svc.connectTimeoutMs !== undefined) assertPositive(svc.connectTimeoutMs, `services.${name}.connectTimeoutMs`);
+    if (svc.loadBalancing !== undefined) validateLoadBalancing(svc.loadBalancing, `services.${name}.loadBalancing`);
     services[key] = { ...svc, name };
   }
 
@@ -127,6 +141,7 @@ export function validateGatewayConfig(input: GatewayConfigInput): GatewayConfig 
 
   return {
     version: input.version ?? '1.0.0',
+    loadBalancing: input.loadBalancing ?? 'round-robin',
     server,
     security: input.security,
     rateLimit: input.rateLimit,
@@ -136,6 +151,13 @@ export function validateGatewayConfig(input: GatewayConfigInput): GatewayConfig 
 }
 
 const VALID_STRATEGIES = new Set<RateLimitStrategy>(['ip', 'apiKey', 'route']);
+const VALID_LB_STRATEGIES = new Set<LoadBalancingStrategy>(['round-robin', 'least-connections']);
+
+function validateLoadBalancing(strategy: LoadBalancingStrategy, label: string): void {
+  if (!VALID_LB_STRATEGIES.has(strategy)) {
+    throw new Error(`Invalid config: ${label} must be "round-robin" or "least-connections"`);
+  }
+}
 
 function validateRateLimit(cfg: RateLimitConfig, label: string): void {
   if (typeof cfg.enabled !== 'boolean') {

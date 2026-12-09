@@ -18,6 +18,7 @@ import {
 } from '../middleware/core.js';
 import { AgentPool } from '../proxy/agentPool.js';
 import { HttpProxyClient, type UpstreamTransport } from '../proxy/httpProxy.js';
+import { LoadBalancer } from '../traffic/loadBalancer.js';
 import { TokenBucketLimiter } from '../traffic/tokenBucket.js';
 import { StructuredLogger, type Logger } from '../utils/logger.js';
 
@@ -25,6 +26,7 @@ export interface GatewayServerOptions {
   config: GatewayConfig;
   logger?: Logger;
   registry?: StaticServiceRegistry;
+  loadBalancer?: LoadBalancer;
   agentPool?: AgentPool;
   transport?: UpstreamTransport;
   rateLimiter?: TokenBucketLimiter;
@@ -35,6 +37,7 @@ export class GatewayServer {
   private activeConfig: GatewayConfig;
   readonly logger: Logger;
   readonly registry: StaticServiceRegistry;
+  readonly loadBalancer: LoadBalancer;
   readonly router: Router;
   readonly agentPool: AgentPool;
   readonly transport: UpstreamTransport;
@@ -49,6 +52,7 @@ export class GatewayServer {
     this.activeConfig = options.config;
     this.logger = options.logger ?? new StructuredLogger(this.activeConfig.server.logLevel, { component: 'api-gateway' });
     this.registry = options.registry ?? new StaticServiceRegistry(this.activeConfig.services);
+    this.loadBalancer = options.loadBalancer ?? new LoadBalancer(this.registry, () => this.activeConfig.loadBalancing ?? 'round-robin');
     this.router = new Router(this.activeConfig.routes);
     this.agentPool = options.agentPool ?? new AgentPool();
     this.transport = options.transport ?? new HttpProxyClient(this.agentPool);
@@ -77,13 +81,13 @@ export class GatewayServer {
           await next();
         },
       })
-      .use(routeResolverMiddleware(this.router, this.registry))
+      .use(routeResolverMiddleware(this.router, this.loadBalancer))
       .use(authMiddleware(getConfig))
       .use(rateLimitMiddleware(getConfig, this.rateLimiter))
-      .use(timeoutMiddleware(getConfig, this.registry));
+      .use(timeoutMiddleware(getConfig, this.loadBalancer));
 
     for (const custom of options.routeStageMiddlewares ?? []) this.pipeline.use(custom);
-    this.pipeline.use(proxyHandlerMiddleware(this.transport, this.registry, getConfig));
+    this.pipeline.use(proxyHandlerMiddleware(this.transport, this.loadBalancer, getConfig));
 
     this.server = http.createServer((req, res) => {
       const task = this.handleRequest(req, res);

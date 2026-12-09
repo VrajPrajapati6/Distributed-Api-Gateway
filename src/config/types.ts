@@ -23,9 +23,12 @@ export interface UpstreamInstanceConfig {
   metadata?: Record<string, unknown>;
 }
 
+export type LoadBalancingStrategy = 'round-robin' | 'least-connections';
+
 export interface ServiceConfig {
   name: string;
   instances: UpstreamInstanceConfig[];
+  loadBalancing?: LoadBalancingStrategy;
   timeoutMs?: number;
   connectTimeoutMs?: number;
   preserveHostHeader?: boolean;
@@ -85,6 +88,7 @@ export interface RouteConfig {
 
 export interface GatewayConfig {
   version?: string;
+  loadBalancing?: LoadBalancingStrategy;
   server: ServerConfig;
   security?: SecurityConfig;
   rateLimit?: RateLimitConfig;

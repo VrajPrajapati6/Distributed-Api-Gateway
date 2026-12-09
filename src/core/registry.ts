@@ -1,4 +1,4 @@
-import type { ConnectionPoolConfig, ServiceConfig } from '../config/types.js';
+import type { ConnectionPoolConfig, LoadBalancingStrategy, ServiceConfig } from '../config/types.js';
 import type { RequestContext } from './context.js';
 import { ServiceUnavailableError } from './errors.js';
 
@@ -7,21 +7,23 @@ export interface UpstreamInstance {
   readonly serviceName: string;
   readonly url: URL;
   healthy: boolean;
+  activeConnections: number;
   readonly metadata?: Record<string, unknown>;
 }
 
 export interface RegisteredService {
   readonly name: string;
   readonly instances: UpstreamInstance[];
+  readonly loadBalancing?: LoadBalancingStrategy;
   readonly timeoutMs?: number;
   readonly connectTimeoutMs?: number;
   readonly preserveHostHeader: boolean;
   readonly connectionPool?: ConnectionPoolConfig;
 }
 
-/** Extension seam for Phase 2 load balancers (Round Robin, Least Connections, P2C). */
 export interface UpstreamSelector {
   selectInstance(serviceName: string, ctx: RequestContext): UpstreamInstance;
+  releaseInstance?(instance: UpstreamInstance): void;
   getService(serviceName: string): RegisteredService | undefined;
 }
 
@@ -41,8 +43,10 @@ export class StaticServiceRegistry implements UpstreamSelector {
         serviceName,
         url: new URL(inst.url),
         healthy: true,
+        activeConnections: 0,
         metadata: inst.metadata,
       })),
+      loadBalancing: config.loadBalancing,
       timeoutMs: config.timeoutMs,
       connectTimeoutMs: config.connectTimeoutMs,
       preserveHostHeader: config.preserveHostHeader ?? false,

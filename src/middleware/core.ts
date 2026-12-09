@@ -109,7 +109,7 @@ export function errorHandlerMiddleware(logger: Logger): Middleware {
   };
 }
 
-/** Matches the route and selects a target upstream instance onto RequestContext. */
+/** Matches the route, selects a healthy upstream instance, and releases active count on completion. */
 export function routeResolverMiddleware(router: Router, selector: UpstreamSelector): Middleware {
   return {
     name: 'routeResolver',
@@ -117,8 +117,18 @@ export function routeResolverMiddleware(router: Router, selector: UpstreamSelect
       const matched = router.match(ctx.method, ctx.url.pathname, ctx.url.search);
       ctx.route = matched;
       ctx.upstreamPath = matched.upstreamPath;
-      ctx.upstream = selector.selectInstance(matched.config.service, ctx);
-      await next();
+      const instance = selector.selectInstance(matched.config.service, ctx);
+      ctx.upstream = instance;
+
+      let released = false;
+      try {
+        await next();
+      } finally {
+        if (!released) {
+          released = true;
+          selector.releaseInstance?.(instance);
+        }
+      }
     },
   };
 }
