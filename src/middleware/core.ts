@@ -13,6 +13,7 @@ import type { UpstreamSelector } from '../core/registry.js';
 import type { Router } from '../core/router.js';
 import type { UpstreamTransport } from '../proxy/httpProxy.js';
 import { authenticateRequest, authorizeIdentity } from '../security/auth.js';
+import type { AdmissionController } from '../traffic/admissionController.js';
 import type { TenantConcurrencyLimiter } from '../traffic/tenantLimiter.js';
 import { buildRateLimitKey, type TokenBucketLimiter } from '../traffic/tokenBucket.js';
 import type { Logger } from '../utils/logger.js';
@@ -111,16 +112,25 @@ export function errorHandlerMiddleware(logger: Logger): Middleware {
   };
 }
 
-/** Matches the route, selects a healthy upstream instance, and releases active count on completion. */
-export function routeResolverMiddleware(router: Router, selector: UpstreamSelector): Middleware {
+/** Enforces gateway-wide concurrent request capacity with guaranteed release. */
+export function gatewayAdmissionMiddleware(
+  getConfig: () => GatewayConfig,
+  admission: AdmissionController
+): Middleware {
   return {
-    name: 'routeResolver',
-    async handle(ctx, next) {
-      const matched = router.match(ctx.method, ctx.url.pathname, ctx.url.search);
-      ctx.route = matched;
-      ctx.upstreamPath = matched.upstreamPath;
-      const instance = selector.selectInstance(matched.config.service, ctx);
-      ctx.upstream = instance;
+    name: 'gatewayAdmission',
+    async handle(_ctx, next) {
+      const limit = getConfig().server.maxConcurrentRequests;
+      if (limit === undefined) {
+        await next();
+        return;
+      }
+
+      if (!admission.tryAcquireGateway(limit)) {
+        throw new ServiceUnavailableError('Gateway concurrent request capacity exceeded', {
+          maxConcurrentRequests: limit,
+        });
+      }
 
       let released = false;
       try {
@@ -128,9 +138,22 @@ export function routeResolverMiddleware(router: Router, selector: UpstreamSelect
       } finally {
         if (!released) {
           released = true;
-          selector.releaseInstance?.(instance);
+          admission.releaseGateway();
         }
       }
+    },
+  };
+}
+
+/** Matches the route and populates `ctx.route` and `ctx.upstreamPath`. */
+export function routeResolverMiddleware(router: Router): Middleware {
+  return {
+    name: 'routeResolver',
+    async handle(ctx, next) {
+      const matched = router.match(ctx.method, ctx.url.pathname, ctx.url.search);
+      ctx.route = matched;
+      ctx.upstreamPath = matched.upstreamPath;
+      await next();
     },
   };
 }
@@ -160,7 +183,7 @@ export function rateLimitMiddleware(getConfig: () => GatewayConfig, limiter: Tok
       const tenantId = ctx.identity?.tenantId;
       const tenantPolicy = tenantId ? getConfig().tenants?.[tenantId]?.rateLimit : undefined;
       const policy = routePolicy
-        ? (routePolicy.strategy === 'tenant' && tenantPolicy ? tenantPolicy : routePolicy)
+        ? (routePolicy.enabled && routePolicy.strategy === 'tenant' && tenantPolicy ? tenantPolicy : routePolicy)
         : (tenantPolicy ?? getConfig().rateLimit);
 
       if (!policy?.enabled) {
@@ -231,6 +254,41 @@ export function tenantConcurrencyMiddleware(
   };
 }
 
+/** Enforces per-service maximum concurrent upstream requests with guaranteed release. */
+export function serviceAdmissionMiddleware(
+  selector: UpstreamSelector,
+  admission: AdmissionController
+): Middleware {
+  return {
+    name: 'serviceAdmission',
+    async handle(ctx, next) {
+      const serviceName = ctx.route?.config.service;
+      const limit = serviceName ? selector.getService(serviceName)?.maxConcurrentRequests : undefined;
+      if (!serviceName || limit === undefined) {
+        await next();
+        return;
+      }
+
+      if (!admission.tryAcquireService(serviceName, limit)) {
+        throw new ServiceUnavailableError(`Service "${serviceName}" concurrent request capacity exceeded`, {
+          serviceName,
+          maxConcurrentRequests: limit,
+        });
+      }
+
+      let released = false;
+      try {
+        await next();
+      } finally {
+        if (!released) {
+          released = true;
+          admission.releaseService(serviceName);
+        }
+      }
+    },
+  };
+}
+
 /** Enforces per-route, per-service, or global deadlines via AbortController. */
 export function timeoutMiddleware(getConfig: () => GatewayConfig, selector: UpstreamSelector): Middleware {
   return {
@@ -254,7 +312,7 @@ export function timeoutMiddleware(getConfig: () => GatewayConfig, selector: Upst
   };
 }
 
-/** Terminal middleware forwarding the request to the resolved upstream via UpstreamTransport. */
+/** Selects a healthy instance, forwards via UpstreamTransport, records EWMA latency, and releases activeConnections. */
 export function proxyHandlerMiddleware(
   transport: UpstreamTransport,
   selector: UpstreamSelector,
@@ -263,19 +321,31 @@ export function proxyHandlerMiddleware(
   return {
     name: 'proxyHandler',
     async handle(ctx) {
-      if (!ctx.route || !ctx.upstream || !ctx.upstreamPath) {
-        throw new ServiceUnavailableError('No upstream target resolved for request');
+      if (!ctx.route || !ctx.upstreamPath) {
+        throw new ServiceUnavailableError('No upstream route resolved for request');
       }
-      const service = selector.getService(ctx.route.config.service);
-      const startedAt = performance.now();
-      await transport.forward(ctx, {
-        target: ctx.upstream,
-        upstreamPath: ctx.upstreamPath,
-        preserveHostHeader: ctx.route.config.preserveHostHeader ?? service?.preserveHostHeader ?? false,
-        connectTimeoutMs: service?.connectTimeoutMs ?? getConfig().server.connectTimeoutMs,
-        connectionPool: service?.connectionPool,
-      });
-      selector.recordLatency?.(ctx.upstream, performance.now() - startedAt);
+
+      const instance = selector.selectInstance(ctx.route.config.service, ctx);
+      ctx.upstream = instance;
+
+      let released = false;
+      try {
+        const service = selector.getService(ctx.route.config.service);
+        const startedAt = performance.now();
+        await transport.forward(ctx, {
+          target: instance,
+          upstreamPath: ctx.upstreamPath,
+          preserveHostHeader: ctx.route.config.preserveHostHeader ?? service?.preserveHostHeader ?? false,
+          connectTimeoutMs: service?.connectTimeoutMs ?? getConfig().server.connectTimeoutMs,
+          connectionPool: service?.connectionPool,
+        });
+        selector.recordLatency?.(instance, performance.now() - startedAt);
+      } finally {
+        if (!released) {
+          released = true;
+          selector.releaseInstance?.(instance);
+        }
+      }
     },
   };
 }

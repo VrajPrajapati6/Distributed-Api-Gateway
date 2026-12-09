@@ -22,11 +22,11 @@ Part 1 establishes the **Gateway Core Engine** across seven foundational enginee
 7. **Concurrency, Timeouts & Resource Management** — Non-blocking asynchronous I/O, backpressure via `stream.pipe`, `AbortController` disconnect/timeout propagation, connection timeouts (`connectTimeoutMs`), isolated per-request error boundaries, and graceful connection draining on shutdown.
 
 ### Scope & Limitations (Intentional Boundaries)
-Part 1 + Section 2 (Parts 1–4) intentionally **do not** implement later-phase features:
+Section 1 (Gateway Core Engine) and Section 2 (Intelligent Traffic Management, Parts 1–5) are complete. Later-phase features remain deferred:
 - No Sliding Window / Fixed Window / Leaky Bucket / GCRA rate limiters, Weighted/P2C/Consistent-Hashing load balancers, or Deficit Round Robin / WFQ scheduling.
-- No In-Memory LRU Cache, Single-Flight coalescing, Circuit Breaker state machines, or automatic retries (Part 3).
-- No Redis, PostgreSQL, or multi-gateway distributed coordination (Part 4).
-- No Prometheus/Grafana/OpenTelemetry exporters or Docker deployment (Part 5).
+- No In-Memory LRU Cache, Single-Flight coalescing, Circuit Breaker state machines, or automatic retries (Section 3).
+- No Redis, PostgreSQL, or multi-gateway distributed coordination (Section 4).
+- No Prometheus/Grafana/OpenTelemetry exporters or Docker deployment (Section 5).
 
 ---
 
@@ -43,24 +43,28 @@ flowchart TD
         MW2["2. requestLoggerMiddleware"]
         MW3["3. errorHandlerMiddleware"]
         MW4["4. gatewayHealth (/_gateway/health)"]
-        MW5["5. routeResolverMiddleware"]
-        MW6["6. authMiddleware (JWT / API Key / RBAC)"]
-        MW7["7. rateLimitMiddleware (Token Bucket)"]
-        MW8["8. tenantConcurrencyMiddleware"]
-        MW9["9. timeoutMiddleware (AbortController)"]
-        MW10["10. [Optional routeStageMiddlewares]"]
-        MW11["11. proxyHandlerMiddleware (+ EWMA latency)"]
-        MW1 --> MW2 --> MW3 --> MW4 --> MW5 --> MW6 --> MW7 --> MW8 --> MW9 --> MW10 --> MW11
+        MW5["5. gatewayAdmissionMiddleware (503)"]
+        MW6["6. routeResolverMiddleware"]
+        MW7["7. authMiddleware (JWT / API Key / RBAC)"]
+        MW8["8. rateLimitMiddleware (Token Bucket)"]
+        MW9["9. tenantConcurrencyMiddleware (429)"]
+        MW10["10. serviceAdmissionMiddleware (503)"]
+        MW11["11. timeoutMiddleware (AbortController)"]
+        MW12["12. [Optional routeStageMiddlewares]"]
+        MW13["13. proxyHandlerMiddleware (LB select + EWMA)"]
+        MW1 --> MW2 --> MW3 --> MW4 --> MW5 --> MW6 --> MW7 --> MW8 --> MW9 --> MW10 --> MW11 --> MW12 --> MW13
     end
 
-    MW5 --> Router["Router (Exact / :param / Prefix / Wildcard)"]
-    MW5 --> LoadBalancer["LoadBalancer (RR / Least Connections + EWMA)"]
+    MW5 --> Admission["AdmissionController (src/traffic/admissionController.ts)"]
+    MW10 --> Admission
+    MW6 --> Router["Router (Exact / :param / Prefix / Wildcard)"]
+    MW7 --> Auth["Security Module (verifyJwt / verifyApiKey / tenantId / RBAC)"]
+    MW8 --> Limiter["TokenBucketLimiter (src/traffic/tokenBucket.ts)"]
+    MW9 --> TenantLimiter["TenantConcurrencyLimiter (src/traffic/tenantLimiter.ts)"]
+    MW13 --> LoadBalancer["LoadBalancer (RR / Least Connections + EWMA)"]
     LoadBalancer --> Registry["StaticServiceRegistry (Health & Instances)"]
     HealthChecker["HealthChecker (Active HTTP /health)"] -.-> Registry
-    MW6 --> Auth["Security Module (verifyJwt / verifyApiKey / tenantId / RBAC)"]
-    MW7 --> Limiter["TokenBucketLimiter (src/traffic/tokenBucket.ts)"]
-    MW8 --> TenantLimiter["TenantConcurrencyLimiter (src/traffic/tenantLimiter.ts)"]
-    MW11 --> Transport["HttpProxyClient (UpstreamTransport)"]
+    MW13 --> Transport["HttpProxyClient (UpstreamTransport)"]
     Transport --> Pool["AgentPool (Keep-Alive HTTP/HTTPS Pools)"]
 
     Pool --> S1["User Service (:4001)"]
@@ -104,29 +108,28 @@ sequenceDiagram
     alt GET /_gateway/health
         P-->>C: 200 JSON health + pool stats (short-circuit)
     else Normal API Route
-        P->>R: 5. routeResolver: router.match() + registry.selectInstance()
-        R-->>P: ctx.route, ctx.upstreamPath, ctx.upstream
-        P->>A: 6. auth: verify JWT/API Key + check roles/scopes
-        alt Auth fails
-            A-->>P: throw UnauthorizedError (401) / ForbiddenError (403)
-            P-->>C: errorHandler formats JSON error + WWW-Authenticate
-        else Auth passes (or route is public)
-            P->>P: 7. rateLimit: consume token (ip / apiKey / route / tenant)
-            alt Bucket empty
-                P-->>C: 429 Too Many Requests + RateLimit-* + Retry-After
-            else Token consumed
-                P->>P: 8. tenantConcurrency: check & acquire tenant slot
-                alt Tenant concurrency limit exceeded
-                    P-->>C: 429 Too Many Requests
-                else Slot acquired
-                    P->>T: 9. timeout: arm deadline timer on ctx.abortController
-                    P->>HP: 10. proxyHandler -> HttpProxyClient.forward(ctx, opts)
-                    HP->>HP: buildUpstreamHeaders (strip spoofed headers, add X-Tenant-Id, X-Auth-*)
+        P->>P: 5. gatewayAdmission: check server.maxConcurrentRequests
+        alt Gateway full
+            P-->>C: 503 Service Unavailable
+        else Gateway slot acquired
+            P->>R: 6. routeResolver: router.match()
+            R-->>P: ctx.route, ctx.upstreamPath
+            P->>A: 7. auth: verify JWT/API Key + tenantId + RBAC
+            alt Auth fails
+                A-->>P: 401 Unauthorized / 403 Forbidden
+            else Auth passes (or route is public)
+                P->>P: 8. rateLimit: consume token (ip / apiKey / route / tenant)
+                alt Bucket empty
+                    P-->>C: 429 Too Many Requests + RateLimit-* + Retry-After
+                else Token consumed
+                    P->>P: 9. tenantConcurrency: check & acquire tenant slot
+                    P->>P: 10. serviceAdmission: check service.maxConcurrentRequests
+                    P->>T: 11. timeout: arm deadline timer on ctx.abortController
+                    P->>HP: 12. proxyHandler: selectInstance() + forward + recordLatency()
                     HP->>B: Reuse pooled keep-alive socket + stream req body
                     B-->>HP: Upstream status, headers, response stream
                     HP-->>C: writeHead + stream proxyRes directly to res
-                    P->>R: recordLatency(instance, durationMs) updates EWMA
-                    T-->>P: finally: clearTimeout(timer) + release tenant slot + release activeConnections
+                    HP-->>P: finally: release activeConnections, service slot, tenant slot, gateway slot
                     P-->>P: 2. requestLogger finally: emit structured JSON log
                 end
             end
@@ -136,9 +139,9 @@ sequenceDiagram
 
 ### Why This Exact Middleware Order Matters
 1. **`requestContext` runs first** so `X-Request-Id` and `X-Trace-Id` are attached to `res` before any downstream stage can short-circuit or fail.
-2. **`requestLogger` wraps `errorHandler`** (outermost `try/finally` around `errorHandler`'s `try/catch`). When `routeResolver`, `auth`, or `HttpProxyClient` throws a `404`, `401`, `403`, `502`, or `504`, `errorHandler` writes the HTTP response cleanly and returns; `requestLogger`'s `finally` block then observes the **true final `res.statusCode`**.
-3. **`routeResolver` runs before `auth` and `timeout`** because both authorization policies (`route.config.auth`) and deadlines (`route.config.timeoutMs`) are route-specific.
-4. **`auth` runs before `timeout` and `proxyHandler`** so unauthenticated or unauthorized requests fail fast (`401`/`403`) without opening upstream sockets.
+2. **`requestLogger` wraps `errorHandler`** (outermost `try/finally` around `errorHandler`'s `try/catch`) so `401`, `403`, `404`, `405`, `429`, `502`, `503`, and `504` responses log their true final status code.
+3. **`gatewayAdmission` runs after `gatewayHealth`** so `/_gateway/health` probes remain responsive even when API traffic hits `server.maxConcurrentRequests`.
+4. **`auth`, `rateLimit`, `tenantConcurrency`, and `serviceAdmission` run before `proxyHandler` selects a backend instance**, ensuring rejected `401`/`403`/`429`/`503` requests never advance Round Robin cursors or inflate backend `activeConnections`.
 
 ---
 
@@ -348,9 +351,15 @@ Example distribution (`order-1`, `order-2`, `order-3` all healthy):
 - **Per-Tenant Rate Limits:** `TokenBucketLimiter` supports `strategy: 'tenant'` (`global:tenant:<tenantId>` / `route:<id>:tenant:<tenantId>`), allowing per-tenant `tenants.<id>.rateLimit` overrides on top of global/route defaults.
 - **Per-Tenant Concurrency Limits:** `TenantConcurrencyLimiter` + `tenantConcurrencyMiddleware` track active in-flight requests per verified tenant (`tenants.<id>.maxConcurrentRequests ?? defaultTenantMaxConcurrentRequests`), return HTTP `429` when exceeded, and release counts once in `finally` across successes, errors, timeouts, and disconnects.
 
+### 12. Admission Control (`src/traffic/admissionController.ts`, `src/middleware/core.ts`)
+- **Gateway-Level Capacity (`gatewayAdmissionMiddleware`):** Limits total concurrent requests admitted by the gateway via `server.maxConcurrentRequests` (env `GATEWAY_MAX_CONCURRENT_REQUESTS`). Exceeding capacity immediately throws `ServiceUnavailableError` (`503`).
+- **Service-Level Capacity (`serviceAdmissionMiddleware`):** Limits concurrent upstream requests per target service via `services.<name>.maxConcurrentRequests`, independently of other services, throwing `503` when full.
+- **No Queuing & Safe Release:** Excess requests fail fast without queuing. Both middlewares use a once-guarded `try/finally` block (`let released = false`) to release slots across normal responses, errors, timeouts, and client disconnects, clamping at `0`.
+
 Example configuration:
 ```json
 {
+  "server": { "maxConcurrentRequests": 1000 },
   "loadBalancing": "least-connections",
   "ewmaAlpha": 0.3,
   "healthCheck": { "enabled": true, "path": "/health", "intervalMs": 5000, "timeoutMs": 1000, "failureThreshold": 3, "recoveryThreshold": 2 },
@@ -360,9 +369,23 @@ Example configuration:
       "maxConcurrentRequests": 5,
       "rateLimit": { "enabled": true, "capacity": 20, "refillRate": 5, "strategy": "tenant" }
     }
+  },
+  "services": {
+    "payment-service": { "name": "payment-service", "maxConcurrentRequests": 200, "instances": [{ "id": "payment-1", "url": "http://127.0.0.1:4003" }] }
   }
 }
 ```
+
+### Section 2 Complexity, Limits & Scope Summary
+
+| Mechanism | What It Limits / Measures | Algorithm & Complexity | Reject Status | State Scope |
+|---|---|---|---|---|
+| **Token Bucket** (`tokenBucket.ts`) | Request rate over time (`capacity`, `refillRate` tokens/sec) | Lazy monotonic refill + Map LRU eviction: $O(1)$ amortized | `429` | In-memory, single process |
+| **Round Robin** (`loadBalancer.ts`) | Equal instance distribution | Circular scan over $N$ instances: $O(1)$ typical, $O(N)$ worst | `503` (none healthy) | In-memory, single process |
+| **Least Connections + EWMA** (`loadBalancer.ts`) | Active request balancing + latency tie-break | Linear scan over $N$ instances: $O(N)$; EWMA update: $O(1)$ | `503` (none healthy) | In-memory, single process |
+| **Health Checker** (`healthChecker.ts`) | Periodic backend `/health` liveness | $O(I)$ probes per interval across $I$ instances | Marks unhealthy (`503` if all down) | In-memory, single process |
+| **Tenant Concurrency** (`tenantLimiter.ts`) | Simultaneous active requests per verified tenant | `Map` counter lookup/update: $O(1)$ | `429` | In-memory, single process |
+| **Admission Control** (`admissionController.ts`) | Total gateway & per-service concurrent requests | Integer / `Map` counter lookup/update: $O(1)$ | `503` | In-memory, single process |
 
 ---
 
@@ -426,6 +449,7 @@ API-Infra/
 │   ├── security/
 │   │   └── auth.ts                     # HS256 JWT verifier, SHA-256 API key verifier, RBAC
 │   ├── traffic/
+│   │   ├── admissionController.ts        # Gateway-wide & per-service concurrent admission caps
 │   │   ├── healthChecker.ts              # Active HTTP /health probing + failure/recovery thresholds
 │   │   ├── loadBalancer.ts             # Round Robin, Least Connections, active counts & EWMA latency
 │   │   ├── tenantLimiter.ts            # Per-tenant in-flight concurrency tracking
@@ -435,6 +459,7 @@ API-Infra/
 │   └── index.ts                        # CLI entry point + SIGINT/SIGTERM shutdown
 └── tests/
     ├── unit/
+    │   ├── admissionController.test.ts # Gateway & service admission limits and release guards
     │   ├── auth.test.ts                # JWT, API key, tenantId, and 401 vs 403 RBAC tests
     │   ├── config.test.ts              # Env overrides, validation, and dynamic registry tests
     │   ├── headers.test.ts             # Hop-by-hop stripping, Host, X-Forwarded-*, Via tests
@@ -446,6 +471,7 @@ API-Infra/
     │   └── tokenBucket.test.ts         # Token refill, capacity cap, Retry-After, eviction, tenant keys
     └── integration/
         ├── testHarness.ts              # Ephemeral-port gateway + 5-service test harness
+        ├── admissionControl.test.ts    # Live 503 gateway/service caps + cleanup across failures
         ├── gateway.test.ts             # Health, CRUD methods across all 5 services, custom middleware
         ├── healthAndLatency.test.ts    # Active health failover/recovery + live EWMA tie-breaking
         ├── loadBalancer.test.ts        # Multi-instance RR/LC routing, 503 failover, failure count cleanup
@@ -481,6 +507,7 @@ npm run build
 | `GATEWAY_LOG_LEVEL` | `debug`, `info`, `warn`, `error`, `silent` | `info` |
 | `GATEWAY_REQUEST_TIMEOUT_MS` | Global request deadline (ms) | `15000` |
 | `GATEWAY_CONNECT_TIMEOUT_MS` | TCP connect deadline (ms) | `3000` |
+| `GATEWAY_MAX_CONCURRENT_REQUESTS` | Gateway-wide concurrent request cap | `1000` (in `routes.json`) |
 | `GATEWAY_JWT_SECRET` | HS256 verification secret | `dev-gateway-secret-change-in-production` |
 | `GATEWAY_JWT_ISSUER` | Expected JWT `iss` claim | `api-infrastructure` |
 | `GATEWAY_JWT_AUDIENCE` | Expected JWT `aud` claim | *(unset)* |
@@ -554,7 +581,8 @@ npx vitest run tests/integration  # Run real-HTTP integration tests only
 ```
 
 ### Verified Scenarios
-- **Unit Tests (9 files, 35 tests):**
+- **Unit Tests (10 files, 38 tests):**
+  - `admissionController.test.ts`: Gateway & per-service capacity limits, `503` rejection, zero double-release and non-negative clamping.
   - `healthChecker.test.ts`: Failure/recovery thresholds, probe timeout handling, non-overlapping check guard.
   - `tenantLimiter.test.ts`: Per-tenant concurrency enforcement, tenant isolation, non-negative release.
   - `loadBalancer.test.ts`: Round Robin wrap-around, unhealthy skip/recovery, list shrink safety, `503` on zero healthy, Least Connections + EWMA latency tie-breaking, clamp at `0`.
@@ -564,7 +592,8 @@ npx vitest run tests/integration  # Run real-HTTP integration tests only
   - `config.test.ts`: `GATEWAY_*` env overrides, validation (`rateLimit`, `loadBalancing`, `ewmaAlpha`, `healthCheck`, `tenants`), instance health toggle, deregistration.
   - `headers.test.ts`: Standard + `Connection`-nominated hop-by-hop stripping, `Host` preservation, `X-Forwarded-*`, `Via`, correlation IDs.
   - `pipeline.test.ts`: Onion execution order, short-circuiting with outer unwinding, error propagation, double-`next()` guard.
-- **Integration Tests (9 files, 27 real-socket HTTP tests):**
+- **Integration Tests (10 files, 29 real-socket HTTP tests):**
+  - `admissionControl.test.ts`: Live gateway & per-service `503` caps, `/_gateway/health` bypass, independent service isolation, Round Robin cursor integrity on `503`, cleanup across `502`/`504`/disconnect.
   - `healthAndLatency.test.ts`: Active HTTP `/health` failover and automatic recovery, live EWMA latency tracking and Least Connections fast-instance preference.
   - `multiTenant.test.ts`: Verified `tenantId` (spoofed header overwritten), independent per-tenant rate limits, per-tenant concurrency caps (`429`) without blocking other tenants, counter cleanup on `502`/`504`/disconnect.
   - `loadBalancer.test.ts`: Live Round Robin (`A->B->C`), unhealthy failover + `503`, concurrent Least Connections distribution, strategy switching via `reloadConfig()`, zero leaked counts across `502`/`504`/abort/stream errors.
@@ -577,9 +606,9 @@ npx vitest run tests/integration  # Run real-HTTP integration tests only
 
 ### Known Limitations
 - JWT verification supports `HS256` symmetric secrets; asymmetric `RS256`/JWKS support is not included yet.
-- Rate limits, tenant concurrency counts, and health-check states are in-memory per gateway process (distributed Redis state belongs to Part 4).
-- Passive outlier detection, circuit breakers, and automatic retries belong to Part 3.
-- Route configuration is loaded from JSON/env and reloaded in memory via `reloadConfig()`; persistent versioned storage belongs to Part 4 (PostgreSQL).
+- Rate limits, tenant concurrency counts, admission counters, and health-check states are in-memory per gateway process (distributed Redis state belongs to Section 4).
+- Passive outlier detection, circuit breakers, automatic retries, and caching belong to Section 3.
+- Route configuration is loaded from JSON/env and reloaded in memory via `reloadConfig()`; persistent versioned storage belongs to Section 4 (PostgreSQL).
 
 ---
 

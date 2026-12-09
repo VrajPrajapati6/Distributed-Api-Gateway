@@ -9,16 +9,19 @@ import { Router } from '../core/router.js';
 import {
   authMiddleware,
   errorHandlerMiddleware,
+  gatewayAdmissionMiddleware,
   proxyHandlerMiddleware,
   rateLimitMiddleware,
   requestContextMiddleware,
   requestLoggerMiddleware,
   routeResolverMiddleware,
+  serviceAdmissionMiddleware,
   tenantConcurrencyMiddleware,
   timeoutMiddleware,
 } from '../middleware/core.js';
 import { AgentPool } from '../proxy/agentPool.js';
 import { HttpProxyClient, type UpstreamTransport } from '../proxy/httpProxy.js';
+import { AdmissionController } from '../traffic/admissionController.js';
 import { HealthChecker } from '../traffic/healthChecker.js';
 import { LoadBalancer } from '../traffic/loadBalancer.js';
 import { TenantConcurrencyLimiter } from '../traffic/tenantLimiter.js';
@@ -35,6 +38,7 @@ export interface GatewayServerOptions {
   transport?: UpstreamTransport;
   rateLimiter?: TokenBucketLimiter;
   tenantLimiter?: TenantConcurrencyLimiter;
+  admissionController?: AdmissionController;
   routeStageMiddlewares?: MiddlewareInput[];
 }
 
@@ -49,6 +53,7 @@ export class GatewayServer {
   readonly transport: UpstreamTransport;
   readonly rateLimiter: TokenBucketLimiter;
   readonly tenantLimiter: TenantConcurrencyLimiter;
+  readonly admissionController: AdmissionController;
   readonly pipeline: PipelineEngine;
 
   private readonly server: http.Server;
@@ -73,6 +78,7 @@ export class GatewayServer {
     this.transport = options.transport ?? new HttpProxyClient(this.agentPool);
     this.rateLimiter = options.rateLimiter ?? new TokenBucketLimiter();
     this.tenantLimiter = options.tenantLimiter ?? new TenantConcurrencyLimiter();
+    this.admissionController = options.admissionController ?? new AdmissionController();
 
     this.pipeline = new PipelineEngine()
       .use(requestContextMiddleware())
@@ -95,10 +101,12 @@ export class GatewayServer {
           await next();
         },
       })
-      .use(routeResolverMiddleware(this.router, this.loadBalancer))
+      .use(gatewayAdmissionMiddleware(getConfig, this.admissionController))
+      .use(routeResolverMiddleware(this.router))
       .use(authMiddleware(getConfig))
       .use(rateLimitMiddleware(getConfig, this.rateLimiter))
       .use(tenantConcurrencyMiddleware(getConfig, this.tenantLimiter))
+      .use(serviceAdmissionMiddleware(this.loadBalancer, this.admissionController))
       .use(timeoutMiddleware(getConfig, this.loadBalancer));
 
     for (const custom of options.routeStageMiddlewares ?? []) this.pipeline.use(custom);

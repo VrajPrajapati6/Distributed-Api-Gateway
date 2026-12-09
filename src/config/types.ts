@@ -8,6 +8,7 @@ export interface ServerConfig {
   keepAliveTimeoutMs: number;
   headersTimeoutMs: number;
   shutdownTimeoutMs: number;
+  maxConcurrentRequests?: number;
   logLevel: LogLevel;
 }
 
@@ -39,6 +40,7 @@ export interface ServiceConfig {
   instances: UpstreamInstanceConfig[];
   loadBalancing?: LoadBalancingStrategy;
   healthCheckPath?: string;
+  maxConcurrentRequests?: number;
   timeoutMs?: number;
   connectTimeoutMs?: number;
   preserveHostHeader?: boolean;

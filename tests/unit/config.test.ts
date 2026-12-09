@@ -106,4 +106,31 @@ describe('Configuration & Service Registry', () => {
       })
     ).toThrow(/maxConcurrentRequests/);
   });
+
+  it('validates gateway and per-service maxConcurrentRequests and supports GATEWAY_MAX_CONCURRENT_REQUESTS', () => {
+    const withEnv = validateGatewayConfig(
+      applyEnvOverrides(baseInput, { GATEWAY_MAX_CONCURRENT_REQUESTS: '150' })
+    );
+    expect(withEnv.server.maxConcurrentRequests).toBe(150);
+
+    expect(() =>
+      validateGatewayConfig({
+        ...baseInput,
+        server: { maxConcurrentRequests: 0 },
+      })
+    ).toThrow(/server\.maxConcurrentRequests/);
+
+    expect(() =>
+      validateGatewayConfig({
+        ...baseInput,
+        services: {
+          'user-service': {
+            name: 'user-service',
+            maxConcurrentRequests: -2,
+            instances: [{ id: 'u1', url: 'http://127.0.0.1:4001' }],
+          },
+        },
+      })
+    ).toThrow(/services\.user-service\.maxConcurrentRequests/);
+  });
 });

@@ -18,6 +18,7 @@
     "keepAliveTimeoutMs": 65000,
     "headersTimeoutMs": 60000,
     "shutdownTimeoutMs": 10000,
+    "maxConcurrentRequests": 1000,
     "logLevel": "info"
   },
   "security": {
@@ -62,6 +63,7 @@
     "payment-service": {
       "name": "payment-service",
       "timeoutMs": 5000,
+      "maxConcurrentRequests": 200,
       "instances": [{ "id": "payment-1", "url": "http://127.0.0.1:4003" }]
     },
     "inventory-service": {

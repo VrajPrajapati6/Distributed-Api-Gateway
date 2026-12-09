@@ -17,6 +17,7 @@ export interface RegisteredService {
   readonly instances: UpstreamInstance[];
   readonly loadBalancing?: LoadBalancingStrategy;
   readonly healthCheckPath?: string;
+  readonly maxConcurrentRequests?: number;
   readonly timeoutMs?: number;
   readonly connectTimeoutMs?: number;
   readonly preserveHostHeader: boolean;
@@ -51,6 +52,7 @@ export class StaticServiceRegistry implements UpstreamSelector {
       })),
       loadBalancing: config.loadBalancing,
       healthCheckPath: config.healthCheckPath,
+      maxConcurrentRequests: config.maxConcurrentRequests,
       timeoutMs: config.timeoutMs,
       connectTimeoutMs: config.connectTimeoutMs,
       preserveHostHeader: config.preserveHostHeader ?? false,

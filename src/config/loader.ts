@@ -46,6 +46,9 @@ export function applyEnvOverrides(
   if (env.GATEWAY_LOG_LEVEL) server.logLevel = env.GATEWAY_LOG_LEVEL as LogLevel;
   if (env.GATEWAY_REQUEST_TIMEOUT_MS) server.requestTimeoutMs = Number(env.GATEWAY_REQUEST_TIMEOUT_MS);
   if (env.GATEWAY_CONNECT_TIMEOUT_MS) server.connectTimeoutMs = Number(env.GATEWAY_CONNECT_TIMEOUT_MS);
+  if (env.GATEWAY_MAX_CONCURRENT_REQUESTS !== undefined) {
+    server.maxConcurrentRequests = Number(env.GATEWAY_MAX_CONCURRENT_REQUESTS);
+  }
 
   const security: SecurityConfig = {
     ...(input.security ?? {}),
@@ -114,6 +117,9 @@ export function validateGatewayConfig(input: GatewayConfigInput): GatewayConfig 
   for (const field of ['requestTimeoutMs', 'connectTimeoutMs', 'keepAliveTimeoutMs', 'headersTimeoutMs', 'shutdownTimeoutMs'] as const) {
     assertPositive(server[field], `server.${field}`);
   }
+  if (server.maxConcurrentRequests !== undefined) {
+    assertPositiveInt(server.maxConcurrentRequests, 'server.maxConcurrentRequests');
+  }
 
   if (input.security?.jwt && !input.security.jwt.secret) {
     throw new Error('Invalid config: security.jwt.secret must be non-empty');
@@ -155,6 +161,9 @@ export function validateGatewayConfig(input: GatewayConfigInput): GatewayConfig 
     }
     if (svc.timeoutMs !== undefined) assertPositive(svc.timeoutMs, `services.${name}.timeoutMs`);
     if (svc.connectTimeoutMs !== undefined) assertPositive(svc.connectTimeoutMs, `services.${name}.connectTimeoutMs`);
+    if (svc.maxConcurrentRequests !== undefined) {
+      assertPositiveInt(svc.maxConcurrentRequests, `services.${name}.maxConcurrentRequests`);
+    }
     if (svc.healthCheckPath !== undefined && !svc.healthCheckPath.startsWith('/')) {
       throw new Error(`Invalid config: services.${name}.healthCheckPath must start with "/"`);
     }
