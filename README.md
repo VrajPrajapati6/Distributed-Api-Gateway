@@ -1,4 +1,4 @@
-# API Infrastructure — Part 1: Gateway Core Engine
+# API Infrastructure — Gateway Core & Intelligent Traffic Management (Sections 1 & 2)
 
 A centralized, modular **API Gateway and HTTP/1.1 Reverse Proxy** built from first principles using **Node.js (`node:http`, `node:https`, `node:crypto`)** and **strict TypeScript** with **zero runtime third-party dependencies**.
 
@@ -48,15 +48,15 @@ flowchart TD
         MW7["7. authMiddleware (JWT / API Key / RBAC)"]
         MW8["8. rateLimitMiddleware (Token Bucket)"]
         MW9["9. tenantConcurrencyMiddleware (429)"]
-        MW10["10. serviceAdmissionMiddleware (503)"]
-        MW11["11. timeoutMiddleware (AbortController)"]
-        MW12["12. [Optional routeStageMiddlewares]"]
+        MW10["10. timeoutMiddleware (AbortController)"]
+        MW11["11. [Optional routeStageMiddlewares]"]
+        MW12["12. serviceAdmissionMiddleware (503)"]
         MW13["13. proxyHandlerMiddleware (LB select + EWMA)"]
         MW1 --> MW2 --> MW3 --> MW4 --> MW5 --> MW6 --> MW7 --> MW8 --> MW9 --> MW10 --> MW11 --> MW12 --> MW13
     end
 
     MW5 --> Admission["AdmissionController (src/traffic/admissionController.ts)"]
-    MW10 --> Admission
+    MW12 --> Admission
     MW6 --> Router["Router (Exact / :param / Prefix / Wildcard)"]
     MW7 --> Auth["Security Module (verifyJwt / verifyApiKey / tenantId / RBAC)"]
     MW8 --> Limiter["TokenBucketLimiter (src/traffic/tokenBucket.ts)"]
@@ -75,11 +75,12 @@ flowchart TD
 ```
 
 ### Component Relationships
-- **`GatewayServer`** owns the `node:http` server, `PipelineEngine`, `Router`, `StaticServiceRegistry`, `AgentPool`, and `HttpProxyClient`. It coordinates startup, request dispatch, runtime `reloadConfig()`, and graceful shutdown.
-- **`PipelineEngine`** executes middlewares as an onion stack around the terminal `proxyHandlerMiddleware`.
-- **`Router` & `StaticServiceRegistry`** resolve a request's `MatchedRoute` (including rewritten `upstreamPath` and dynamic `params`) and target `UpstreamInstance`.
-- **`src/security/auth.ts`** verifies credentials and enforces least-privilege RBAC policies before any upstream socket is allocated.
-- **`HttpProxyClient` + `AgentPool`** handle low-level HTTP forwarding, header transformation, streaming, connect/request timeouts, and socket reuse.
+- **`GatewayServer`** owns the `node:http` server, `PipelineEngine`, `Router`, `StaticServiceRegistry`, `LoadBalancer`, `HealthChecker`, `TokenBucketLimiter`, `TenantConcurrencyLimiter`, `AdmissionController`, `AgentPool`, and `HttpProxyClient`. It coordinates startup, request dispatch, runtime `reloadConfig()`, and graceful shutdown.
+- **`PipelineEngine`** executes middlewares as an onion stack around `proxyHandlerMiddleware`.
+- **`Router` & `StaticServiceRegistry`** match incoming routes (`ctx.route`, `ctx.upstreamPath`, `params`) and maintain service definitions, instance health, and active connection / EWMA state.
+- **`src/security/auth.ts`** verifies JWTs and API keys, extracts verified `tenantId`, and enforces RBAC before rate-limiting, tenant, service, or backend capacity is consumed.
+- **`src/traffic/*`** houses the five Section 2 traffic engines (`TokenBucketLimiter`, `LoadBalancer`, `HealthChecker`, `TenantConcurrencyLimiter`, `AdmissionController`).
+- **`HttpProxyClient` + `AgentPool`** handle streaming HTTP forwarding, header sanitization, connect/request timeouts, and socket reuse.
 
 ---
 
@@ -123,9 +124,10 @@ sequenceDiagram
                     P-->>C: 429 Too Many Requests + RateLimit-* + Retry-After
                 else Token consumed
                     P->>P: 9. tenantConcurrency: check & acquire tenant slot
-                    P->>P: 10. serviceAdmission: check service.maxConcurrentRequests
-                    P->>T: 11. timeout: arm deadline timer on ctx.abortController
-                    P->>HP: 12. proxyHandler: selectInstance() + forward + recordLatency()
+                    P->>T: 10. timeout: arm deadline timer on ctx.abortController
+                    P->>P: 11. [Optional routeStageMiddlewares]
+                    P->>P: 12. serviceAdmission: acquire service slot right before proxy
+                    P->>HP: 13. proxyHandler: selectInstance() + forward + recordLatency()
                     HP->>B: Reuse pooled keep-alive socket + stream req body
                     B-->>HP: Upstream status, headers, response stream
                     HP-->>C: writeHead + stream proxyRes directly to res
@@ -140,8 +142,10 @@ sequenceDiagram
 ### Why This Exact Middleware Order Matters
 1. **`requestContext` runs first** so `X-Request-Id` and `X-Trace-Id` are attached to `res` before any downstream stage can short-circuit or fail.
 2. **`requestLogger` wraps `errorHandler`** (outermost `try/finally` around `errorHandler`'s `try/catch`) so `401`, `403`, `404`, `405`, `429`, `502`, `503`, and `504` responses log their true final status code.
-3. **`gatewayAdmission` runs after `gatewayHealth`** so `/_gateway/health` probes remain responsive even when API traffic hits `server.maxConcurrentRequests`.
-4. **`auth`, `rateLimit`, `tenantConcurrency`, and `serviceAdmission` run before `proxyHandler` selects a backend instance**, ensuring rejected `401`/`403`/`429`/`503` requests never advance Round Robin cursors or inflate backend `activeConnections`.
+3. **`gatewayAdmission` runs after `gatewayHealth`** so `/_gateway/health` probes remain responsive even when API traffic hits `server.maxConcurrentRequests`, while unauthenticated floods are still bounded at the gateway perimeter before deeper work.
+4. **`routeResolver` runs before `auth` without touching backends** because route policies (`route.config.auth`) live on the matched route; it populates `ctx.route` and `ctx.upstreamPath` without selecting an instance or incrementing `activeConnections`.
+5. **`auth` runs before `rateLimit`, `tenantConcurrency`, `serviceAdmission`, and `proxyHandler`**, ensuring unauthenticated (`401`) or unauthorized (`403`) requests never consume tenant buckets, tenant concurrency, service admission slots, Round Robin cursors, or backend `activeConnections`. (Running `rateLimit` post-auth lets `apiKey` and `tenant` strategies use verified identities without double-counting requests.)
+6. **`serviceAdmission` runs after `routeStageMiddlewares` immediately before `proxyHandler`**, so optional pre-proxy middlewares that reject or delay requests never hold upstream service capacity unnecessarily, and service/instance capacity stays reserved until the streamed response body finishes or terminates.
 
 ---
 
@@ -201,7 +205,7 @@ sequenceDiagram
 - **[`src/core/registry.ts`](file:///d:/API-Infra/src/core/registry.ts)**
   - **Responsibility:** Service catalog and upstream instance selection seam.
   - **What it does:** Defines `UpstreamSelector` and implements `StaticServiceRegistry` with `registerService`, `deregisterService`, `replaceServices`, `setInstanceHealth`, and `selectInstance` (returns first healthy instance or throws `503 ServiceUnavailableError`).
-  - **Interacts with:** `GatewayServer`, `routeResolverMiddleware`, `timeoutMiddleware`, `proxyHandlerMiddleware`.
+  - **Interacts with:** `GatewayServer`, `LoadBalancer`, `HealthChecker`, `serviceAdmissionMiddleware`, `timeoutMiddleware`, `proxyHandlerMiddleware`.
   - **Why it exists:** Decouples service resolution from load balancing so Phase 2 algorithms (Round Robin, Least Connections, P2C) can replace `StaticServiceRegistry` behind `UpstreamSelector`.
   - **CS / Design Concept:** Strategy Pattern / Dependency Inversion Principle.
 
@@ -214,15 +218,15 @@ sequenceDiagram
   - **CS / Design Concept:** Constant-Time Cryptographic Verification & Role-Based Access Control (Least Privilege).
 
 - **[`src/middleware/core.ts`](file:///d:/API-Infra/src/middleware/core.ts)**
-  - **Responsibility:** Foundational Part 1 middleware implementations.
-  - **What it does:** Exports `requestContextMiddleware`, `requestLoggerMiddleware`, `errorHandlerMiddleware`, `routeResolverMiddleware`, `authMiddleware`, `timeoutMiddleware`, and `proxyHandlerMiddleware`.
+  - **Responsibility:** Core gateway pipeline middleware implementations.
+  - **What it does:** Exports `requestContextMiddleware`, `requestLoggerMiddleware`, `errorHandlerMiddleware`, `gatewayAdmissionMiddleware`, `routeResolverMiddleware`, `authMiddleware`, `rateLimitMiddleware`, `tenantConcurrencyMiddleware`, `serviceAdmissionMiddleware`, `timeoutMiddleware`, and `proxyHandlerMiddleware`.
   - **Interacts with:** `PipelineEngine`, `GatewayServer`.
   - **Why it exists:** Keeps all core pipeline stages concise and inspectable in one module.
   - **CS / Design Concept:** Single-Responsibility Pipeline Stages & Separation of Concerns.
 
 - **[`src/proxy/headers.ts`](file:///d:/API-Infra/src/proxy/headers.ts)**
   - **Responsibility:** RFC-compliant HTTP header sanitization and proxy metadata injection.
-  - **What it does:** Strips standard hop-by-hop headers (`connection`, `keep-alive`, `transfer-encoding`, `te`, etc.) plus headers nominated in `Connection`, injects `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `Via`, `X-Request-Id`, `X-Trace-Id`, rewrites/preserves `Host`, and replaces gateway credentials (`x-api-key`) with verified `X-Auth-Subject` / `X-Auth-Roles` / `X-Auth-Scheme`.
+  - **What it does:** Strips standard hop-by-hop headers (`connection`, `keep-alive`, `transfer-encoding`, `te`, etc.) plus headers nominated in `Connection`, injects `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `Via`, `X-Request-Id`, `X-Trace-Id`, rewrites/preserves `Host`, strips any client-spoofed `X-Auth-*` and `X-Tenant-Id` headers unconditionally, and replaces gateway credentials (`x-api-key`) with verified `X-Auth-Subject` / `X-Auth-Roles` / `X-Auth-Scheme` / `X-Tenant-Id`.
   - **Interacts with:** `HttpProxyClient`.
   - **Why it exists:** Prevents corrupting persistent hop-by-hop connections and avoids leaking raw client API keys to downstream backends.
   - **CS / Design Concept:** Protocol Normalization & Least-Privilege Credential Isolation.
@@ -302,6 +306,7 @@ sequenceDiagram
   - `ip`: Uses verified socket IP (`ctx.clientIp`), ignoring spoofable `X-Forwarded-For` headers.
   - `apiKey`: Uses verified `ctx.identity.subject` populated by `authMiddleware` (falling back to `ctx.clientIp` on unauthenticated routes), never trusting raw unverified headers.
   - `route`: Shares one bucket across a route (`ctx.route.config.id`).
+  - `tenant`: Uses verified `ctx.identity.tenantId` populated by `authMiddleware` (falling back to `ctx.clientIp` when absent), enabling isolated per-tenant buckets and `tenants.<id>.rateLimit` overrides.
 - **Pipeline Integration & Headers:** `rateLimitMiddleware` executes immediately after `authMiddleware` and before `timeoutMiddleware`/`proxyHandlerMiddleware`, so rejected requests never reach backends. Every evaluated response carries `RateLimit-Limit` and `RateLimit-Remaining`, and `429` responses also include `Retry-After`.
 - **Concurrency & Memory Bounds:** `TokenBucketLimiter.consume()` is synchronous (atomic within a single Node.js event loop, though not cross-process/distributed). `Map` insertion order acts as an $O(1)$ LRU index to evict idle buckets (`idleTtlMs`) and cap total buckets (`maxBuckets`).
 - **Configuration:** Configured globally (`rateLimit`) or per route (`routes[].rateLimit`) with `{ enabled, capacity, refillRate, strategy }`.
@@ -310,7 +315,7 @@ sequenceDiagram
 - **Why Load Balancing Is Needed:** Distributing traffic across multiple instances of a service avoids overloading a single instance and enables routing around unhealthy backends.
 - **Round Robin (`round-robin`):** Maintains a per-service circular cursor (`rrIndex`). Each call scans from the cursor modulo `instances.length`, picks the next `healthy` instance, and advances the cursor—skipping unhealthy instances and safely handling instance-list size changes (`A -> B -> C -> A -> B -> C`).
 - **Least Connections (`least-connections`):** Scans healthy instances and selects the one with the lowest `activeConnections` count (breaking ties deterministically by registration order).
-- **Active Connection Tracking:** `activeConnections` counts in-flight gateway requests—not HTTP `Agent` TCP sockets. `LoadBalancer.selectInstance()` increments `activeConnections` when assigning a request in `routeResolverMiddleware`, and a once-guarded `finally` block calls `LoadBalancer.releaseInstance()` when the request completes or fails (including `502`, `504`, client disconnect `499`, and streaming errors), clamping at `0`.
+- **Active Connection Tracking:** `activeConnections` counts in-flight gateway requests—not HTTP `Agent` TCP sockets. `LoadBalancer.selectInstance()` increments `activeConnections` immediately before upstream forwarding inside `proxyHandlerMiddleware` (after auth, rate limiting, tenant concurrency, and service admission), and a once-guarded `finally` block calls `LoadBalancer.releaseInstance()` when the request completes or fails (including `502`, `504`, client disconnect `499`, and streaming errors), clamping at `0`.
 - **Health Filtering & 503:** Unhealthy instances (`healthy === false`) are skipped by both strategies. If no healthy instance exists, `ServiceUnavailableError` returns HTTP `503`.
 - **Strategy Selection & Configuration:** Set globally via `loadBalancing` (or `GATEWAY_LOAD_BALANCING`, default `'round-robin'`) and overridden per service via `services.<name>.loadBalancing`. Invalid strategy names fail validation at startup/reload.
 
@@ -581,7 +586,7 @@ npx vitest run tests/integration  # Run real-HTTP integration tests only
 ```
 
 ### Verified Scenarios
-- **Unit Tests (10 files, 38 tests):**
+- **Unit Tests (10 files, 39 tests):**
   - `admissionController.test.ts`: Gateway & per-service capacity limits, `503` rejection, zero double-release and non-negative clamping.
   - `healthChecker.test.ts`: Failure/recovery thresholds, probe timeout handling, non-overlapping check guard.
   - `tenantLimiter.test.ts`: Per-tenant concurrency enforcement, tenant isolation, non-negative release.
@@ -590,17 +595,17 @@ npx vitest run tests/integration  # Run real-HTTP integration tests only
   - `router.test.ts`: Exact > `:param` > prefix > `*` wildcard specificity, boundary safety, `405` allowed methods, runtime registration/unregistration, path rewriting.
   - `auth.test.ts`: HS256 JWT validation, `exp`/`iss`/`aud`, tampered signatures, SHA-256 API key validation + expiration, `tenantId` validation, `401` vs `403` RBAC separation.
   - `config.test.ts`: `GATEWAY_*` env overrides, validation (`rateLimit`, `loadBalancing`, `ewmaAlpha`, `healthCheck`, `tenants`), instance health toggle, deregistration.
-  - `headers.test.ts`: Standard + `Connection`-nominated hop-by-hop stripping, `Host` preservation, `X-Forwarded-*`, `Via`, correlation IDs.
+  - `headers.test.ts`: Standard + `Connection`-nominated hop-by-hop stripping, spoofed `X-Auth-*`/`X-Tenant-Id` removal, `Host` preservation, `X-Forwarded-*`, `Via`, correlation IDs.
   - `pipeline.test.ts`: Onion execution order, short-circuiting with outer unwinding, error propagation, double-`next()` guard.
-- **Integration Tests (10 files, 29 real-socket HTTP tests):**
-  - `admissionControl.test.ts`: Live gateway & per-service `503` caps, `/_gateway/health` bypass, independent service isolation, Round Robin cursor integrity on `503`, cleanup across `502`/`504`/disconnect.
-  - `healthAndLatency.test.ts`: Active HTTP `/health` failover and automatic recovery, live EWMA latency tracking and Least Connections fast-instance preference.
+- **Integration Tests (10 files, 33 real-socket HTTP tests):**
+  - `admissionControl.test.ts`: Live gateway & per-service `503` caps, `/_gateway/health` bypass, independent service isolation, Round Robin cursor integrity on `503`, `serviceAdmission` acquired after `routeStageMiddlewares` and held through streamed bodies, cleanup across `502`/`504`/disconnect.
+  - `healthAndLatency.test.ts`: Active HTTP `/health` failover, automatic recovery, probe timeouts, clean probe stop on `GatewayServer.stop()`, live EWMA latency tracking and Least Connections fast-instance preference.
   - `multiTenant.test.ts`: Verified `tenantId` (spoofed header overwritten), independent per-tenant rate limits, per-tenant concurrency caps (`429`) without blocking other tenants, counter cleanup on `502`/`504`/disconnect.
   - `loadBalancer.test.ts`: Live Round Robin (`A->B->C`), unhealthy failover + `503`, concurrent Least Connections distribution, strategy switching via `reloadConfig()`, zero leaked counts across `502`/`504`/abort/stream errors.
   - `rateLimit.test.ts`: `RateLimit-Limit`/`RateLimit-Remaining` headers, `429` + `Retry-After`, backend call count verification on `429`, monotonic refill, independent per-API-Key and per-route buckets, disabled pass-through.
   - `gateway.test.ts`: `/_gateway/health`, `GET`/`POST`/`PUT`/`PATCH`/`DELETE` across all 5 services, custom middleware short-circuiting.
-  - `security.test.ts`: Live `401`/`403`/`200` with JWT & API key, `X-Auth-Subject`/`X-Auth-Roles` propagation, parameterized `/api/users/:id`, invalid vs valid runtime `reloadConfig()`.
-  - `streaming.test.ts`: Chunked streaming responses, 1 MB payload round-trip without truncation, client abort cancelling upstream request.
+  - `security.test.ts`: Live `401`/`403`/`200` with JWT & API key, `X-Auth-Subject`/`X-Auth-Roles` propagation, spoofed public-route header stripping, verification that `401`/`403` never advance Round Robin or consume tenant/backend counters, parameterized `/api/users/:id`, invalid vs valid runtime `reloadConfig()`.
+  - `streaming.test.ts`: Chunked streaming responses, 1 MB payload round-trip without truncation, client abort cancelling upstream request, premature mid-stream upstream drop releasing all capacity counters.
   - `failures.test.ts`: `404` route miss, `405` `Allow` header, upstream `500` passthrough, `504` timeout, `502` dead backend isolation while other routes stay healthy.
   - `concurrency.test.ts`: 150 concurrent mixed-service requests with unique correlation IDs and verified `AgentPool` keep-alive socket reuse.
 

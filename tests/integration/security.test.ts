@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { startOrderService } from '../../services/orderService.js';
 import { startPaymentService } from '../../services/paymentService.js';
-import type { RunningService } from '../../services/shared/createServiceServer.js';
+import { sendJson, startLightweightService, type RunningService } from '../../services/shared/createServiceServer.js';
 import { startUserService } from '../../services/userService.js';
 import { validateGatewayConfig } from '../../src/config/loader.js';
 import { GatewayServer } from '../../src/core/server.js';
@@ -136,5 +136,89 @@ describe('Security (JWT, API Key, RBAC) & Safe Config Reload E2E', () => {
     const health = await (await fetch(`${baseUrl}/_gateway/health`)).json() as { configVersion: string };
     expect(health.configVersion).toBe('1.1.0');
     expect((await fetch(`${baseUrl}/api/users`)).status).toBe(200);
+  });
+
+  it('strips spoofed identity headers on public routes and prevents auth rejections from touching backend/tenant resources', async () => {
+    const publicUserRes = await fetch(`${baseUrl}/api/users/101`, {
+      headers: {
+        'X-Auth-Subject': 'spoofed-admin',
+        'X-Auth-Roles': 'admin',
+        'X-Tenant-Id': 'spoofed-tenant',
+      },
+    });
+    expect(publicUserRes.status).toBe(200);
+    const userJson = (await publicUserRes.json()) as { receivedHeaders: Record<string, string | undefined> };
+    expect(userJson.receivedHeaders['x-auth-subject']).toBeUndefined();
+    expect(userJson.receivedHeaders['x-auth-roles']).toBeUndefined();
+    expect(userJson.receivedHeaders['x-tenant-id']).toBeUndefined();
+
+    // Verify 401/403 rejections do not advance Round Robin, consume tenant buckets, or leak active counts.
+    const svc1 = await startLightweightService({
+      name: 's1',
+      port: 0,
+      routes: [{ method: 'GET', pattern: '/item', handler: ({ res }) => sendJson(res, 200, { instance: 'A' }) }],
+    });
+    const svc2 = await startLightweightService({
+      name: 's2',
+      port: 0,
+      routes: [{ method: 'GET', pattern: '/item', handler: ({ res }) => sendJson(res, 200, { instance: 'B' }) }],
+    });
+
+    const rrConfig = validateGatewayConfig({
+      server: { host: '127.0.0.1', port: 0, logLevel: 'silent', maxConcurrentRequests: 5 },
+      loadBalancing: 'round-robin',
+      security: {
+        jwt: { secret: jwtSecret },
+        apiKeys: [{ key: 'valid-k', subject: 'u1', tenantId: 't1', roles: ['reader'] }],
+      },
+      tenants: {
+        t1: { maxConcurrentRequests: 1, rateLimit: { enabled: true, capacity: 1, refillRate: 0.01, strategy: 'tenant' } },
+      },
+      services: {
+        items: {
+          name: 'items',
+          maxConcurrentRequests: 2,
+          instances: [
+            { id: 'A', url: svc1.baseUrl },
+            { id: 'B', url: svc2.baseUrl },
+          ],
+        },
+      },
+      routes: [
+        {
+          id: 'items',
+          pathPrefix: '/api/item',
+          service: 'items',
+          stripPrefix: '/api',
+          auth: { required: true, roles: ['reader'] },
+        },
+      ],
+    });
+
+    const rrGateway = new GatewayServer({ config: rrConfig });
+    const addr = await rrGateway.start();
+    const rrUrl = `http://${addr.host}:${addr.port}/api/item`;
+
+    try {
+      // 3 rejected requests (401 missing, 401 spoofed tenant, 403 wrong role)
+      expect((await fetch(rrUrl)).status).toBe(401);
+      expect((await fetch(rrUrl, { headers: { 'X-Tenant-Id': 't1' } })).status).toBe(401);
+      const guestJwt = signJwt({ sub: 'g1', tenantId: 't1', roles: ['guest'], exp: Math.floor(Date.now() / 1000) + 60 }, jwtSecret);
+      expect((await fetch(rrUrl, { headers: { Authorization: `Bearer ${guestJwt}` } })).status).toBe(403);
+
+      // First authorized request must still hit Instance A (Round Robin untouched) AND have full 1-token tenant bucket.
+      const ok = await fetch(rrUrl, { headers: { 'X-API-Key': 'valid-k' } });
+      expect(ok.status).toBe(200);
+      expect(((await ok.json()) as { instance: string }).instance).toBe('A');
+      expect(rrGateway.admissionController.getGatewayActive()).toBe(0);
+      expect(rrGateway.admissionController.getServiceActive('items')).toBe(0);
+      expect(rrGateway.tenantLimiter.getActiveCount('t1')).toBe(0);
+      for (const inst of rrGateway.registry.getService('items')!.instances) {
+        expect(inst.activeConnections).toBe(0);
+      }
+    } finally {
+      await rrGateway.stop();
+      await Promise.all([svc1.stop(), svc2.stop()]);
+    }
   });
 });

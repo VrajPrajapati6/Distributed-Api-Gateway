@@ -40,6 +40,10 @@ export class LoadBalancer implements UpstreamSelector {
     instance.activeConnections = Math.max(0, instance.activeConnections - 1);
   }
 
+  reset(): void {
+    this.rrIndex.clear();
+  }
+
   recordLatency(instance: UpstreamInstance, latencyMs: number): void {
     const sample = Math.max(0, latencyMs);
     if (instance.ewmaLatencyMs === undefined) {

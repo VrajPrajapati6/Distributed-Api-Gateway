@@ -46,8 +46,11 @@ export function buildUpstreamHeaders(
   headers['x-trace-id'] = ctx.traceId;
   headers.via = appendHeader(incoming.via, `1.1 ${opts.viaLabel ?? 'api-gateway'}`);
 
-  // Strip untrusted tenant/credential headers and forward verified identity metadata instead.
+  // Strip untrusted identity/credential headers and forward only gateway-verified metadata.
   delete headers['x-tenant-id'];
+  delete headers['x-auth-subject'];
+  delete headers['x-auth-scheme'];
+  delete headers['x-auth-roles'];
   if (ctx.identity) {
     delete headers['x-api-key'];
     headers['x-auth-subject'] = ctx.identity.subject;

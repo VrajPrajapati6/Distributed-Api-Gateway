@@ -106,11 +106,12 @@ export class GatewayServer {
       .use(authMiddleware(getConfig))
       .use(rateLimitMiddleware(getConfig, this.rateLimiter))
       .use(tenantConcurrencyMiddleware(getConfig, this.tenantLimiter))
-      .use(serviceAdmissionMiddleware(this.loadBalancer, this.admissionController))
       .use(timeoutMiddleware(getConfig, this.loadBalancer));
 
     for (const custom of options.routeStageMiddlewares ?? []) this.pipeline.use(custom);
-    this.pipeline.use(proxyHandlerMiddleware(this.transport, this.loadBalancer, getConfig));
+    this.pipeline
+      .use(serviceAdmissionMiddleware(this.loadBalancer, this.admissionController))
+      .use(proxyHandlerMiddleware(this.transport, this.loadBalancer, getConfig));
 
     this.server = http.createServer((req, res) => {
       const task = this.handleRequest(req, res);
@@ -138,6 +139,7 @@ export class GatewayServer {
     const validated = validateGatewayConfig(nextInput);
     this.router.replaceRoutes(validated.routes);
     this.registry.replaceServices(validated.services);
+    this.loadBalancer.reset();
     this.activeConfig = validated;
     this.applyServerTimeouts(validated);
     if (this.running) this.healthChecker.start();

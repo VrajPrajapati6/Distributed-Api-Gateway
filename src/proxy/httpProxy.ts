@@ -46,8 +46,21 @@ export class HttpProxyClient implements UpstreamTransport {
         signal.removeEventListener('abort', onAbort);
         ctx.req.off('error', onClientReqError);
         ctx.res.off('error', onClientResError);
+        ctx.res.off('finish', onResFinish);
+        ctx.res.off('close', onResClose);
+        ctx.req.unpipe(proxyReq);
         if (err) reject(err);
         else resolve();
+      };
+
+      const onResFinish = () => settle();
+      const onResClose = () => {
+        if (!ctx.res.writableFinished) {
+          const err = new ClientAbortedError('Client closed connection before response finished');
+          proxyReq.destroy(err);
+          upstreamRes?.destroy(err);
+          settle(err);
+        }
       };
 
       const proxyReq = requestFn({
@@ -140,7 +153,14 @@ export class HttpProxyClient implements UpstreamTransport {
           if (!ctx.res.writableEnded) ctx.res.destroy();
           settle(new BadGatewayError(`Upstream "${opts.target.serviceName}" aborted response mid-stream`, { service: opts.target.serviceName }));
         });
-        ctx.res.once('finish', () => settle());
+        res.once('close', () => {
+          if (!res.complete) {
+            if (!ctx.res.writableEnded) ctx.res.destroy();
+            settle(new BadGatewayError(`Upstream "${opts.target.serviceName}" closed response prematurely`, { service: opts.target.serviceName }));
+          }
+        });
+        ctx.res.once('finish', onResFinish);
+        ctx.res.once('close', onResClose);
         res.pipe(ctx.res);
       });
 

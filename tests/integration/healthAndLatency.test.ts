@@ -90,6 +90,35 @@ describe('Active Health Checks & EWMA Latency Routing Integration', () => {
     }
   });
 
+  it('stops background health-check probes cleanly when GatewayServer shuts down', async () => {
+    let probeCount = 0;
+    const server = http.createServer((_req, res) => {
+      probeCount += 1;
+      res.writeHead(200);
+      res.end();
+    });
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const addr = server.address() as { port: number };
+
+    const config = validateGatewayConfig({
+      server: { host: '127.0.0.1', port: 0, logLevel: 'silent' },
+      healthCheck: { enabled: true, path: '/health', intervalMs: 25, timeoutMs: 50, failureThreshold: 2, recoveryThreshold: 1 },
+      services: { api: { name: 'api', instances: [{ id: 'A', url: `http://127.0.0.1:${addr.port}` }] } },
+      routes: [{ id: 'work', pathPrefix: '/api/work', service: 'api', stripPrefix: '/api' }],
+    });
+
+    const gateway = new GatewayServer({ config });
+    await gateway.start();
+    await new Promise((r) => setTimeout(r, 80));
+    expect(probeCount).toBeGreaterThan(0);
+
+    await gateway.stop();
+    const countAtStop = probeCount;
+    await new Promise((r) => setTimeout(r, 90));
+    expect(probeCount).toBe(countAtStop);
+  });
+
   it('measures real upstream latency via EWMA and breaks Least Connections ties toward the faster instance', async () => {
     const slowUrl = await startTestBackend({ id: 'slow', delayMs: 90 });
     const fastUrl = await startTestBackend({ id: 'fast', delayMs: 2 });

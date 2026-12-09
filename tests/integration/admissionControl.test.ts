@@ -190,4 +190,74 @@ describe('Admission Control & Section 2 Integration', () => {
       await gateway.stop();
     }
   });
+
+  it('acquires service capacity only after routeStageMiddlewares and holds it until streamed body finishes', async () => {
+    let seenServiceActiveInStage = -1;
+    const streamSvc = await startLightweightService({
+      name: 'stream-svc',
+      port: 0,
+      routes: [
+        {
+          method: 'GET',
+          pattern: '/slow-stream',
+          handler: async ({ res }) => {
+            res.writeHead(200, { 'Content-Type': 'text/plain', 'Transfer-Encoding': 'chunked' });
+            res.write('part-1\n');
+            await new Promise((r) => setTimeout(r, 80));
+            res.end('part-2\n');
+          },
+        },
+      ],
+    });
+
+    const config = validateGatewayConfig({
+      server: { host: '127.0.0.1', port: 0, logLevel: 'silent', maxConcurrentRequests: 5 },
+      services: {
+        'stream-svc': { name: 'stream-svc', maxConcurrentRequests: 1, instances: [{ id: 's1', url: streamSvc.baseUrl }] },
+      },
+      routes: [{ id: 'stream', pathPrefix: '/api/slow-stream', service: 'stream-svc', stripPrefix: '/api' }],
+    });
+
+    const gateway = new GatewayServer({
+      config,
+      routeStageMiddlewares: [
+        {
+          name: 'preProxyGate',
+          async handle(ctx, next) {
+            seenServiceActiveInStage = gateway.admissionController.getServiceActive('stream-svc');
+            if (ctx.req.headers['x-reject-stage'] === '1') {
+              ctx.res.writeHead(403, { 'Content-Type': 'application/json' });
+              ctx.res.end(JSON.stringify({ blocked: true }));
+              return;
+            }
+            await next();
+          },
+        },
+      ],
+    });
+
+    const addr = await gateway.start();
+    const url = `http://${addr.host}:${addr.port}/api/slow-stream`;
+
+    try {
+      // Pre-proxy rejection must not acquire service admission capacity
+      const rejected = await fetch(url, { headers: { 'x-reject-stage': '1' } });
+      expect(rejected.status).toBe(403);
+      expect(seenServiceActiveInStage).toBe(0);
+
+      // During streamed body (headers already flushed, body delayed), serviceActive and activeConnections stay 1
+      const streamRes = await fetch(url);
+      expect(streamRes.status).toBe(200);
+      expect(seenServiceActiveInStage).toBe(0);
+      expect(gateway.admissionController.getServiceActive('stream-svc')).toBe(1);
+      expect(gateway.registry.getService('stream-svc')!.instances[0]!.activeConnections).toBe(1);
+
+      expect(await streamRes.text()).toBe('part-1\npart-2\n');
+      expect(gateway.admissionController.getServiceActive('stream-svc')).toBe(0);
+      expect(gateway.registry.getService('stream-svc')!.instances[0]!.activeConnections).toBe(0);
+    } finally {
+      await gateway.stop();
+      await streamSvc.stop();
+    }
+  });
 });

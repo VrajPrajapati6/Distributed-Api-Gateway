@@ -81,4 +81,30 @@ describe('HTTP header normalization', () => {
     expect(downstream['x-trace-id']).toBe('trace-456');
     expect(downstream.via).toBe('1.1 api-gateway');
   });
+
+  it('strips spoofed identity and tenant headers on unauthenticated or empty-role contexts', () => {
+    const req = new http.IncomingMessage({ remoteAddress: '127.0.0.1' } as never);
+    req.method = 'GET';
+    req.url = '/api/users';
+    req.headers = {
+      host: 'localhost:8080',
+      'x-auth-subject': 'spoofed-admin',
+      'x-auth-scheme': 'jwt',
+      'x-auth-roles': 'admin,superuser',
+      'x-tenant-id': 'spoofed-tenant',
+    };
+    const ctx = createRequestContext(req, new http.ServerResponse(req));
+
+    const publicHeaders = buildUpstreamHeaders(ctx, { targetHost: '127.0.0.1:4001', preserveHostHeader: false });
+    expect(publicHeaders['x-auth-subject']).toBeUndefined();
+    expect(publicHeaders['x-auth-scheme']).toBeUndefined();
+    expect(publicHeaders['x-auth-roles']).toBeUndefined();
+    expect(publicHeaders['x-tenant-id']).toBeUndefined();
+
+    ctx.identity = { subject: 'real-user', scheme: 'jwt', roles: [], scopes: [] };
+    const authHeaders = buildUpstreamHeaders(ctx, { targetHost: '127.0.0.1:4001', preserveHostHeader: false });
+    expect(authHeaders['x-auth-subject']).toBe('real-user');
+    expect(authHeaders['x-auth-roles']).toBeUndefined();
+    expect(authHeaders['x-tenant-id']).toBeUndefined();
+  });
 });

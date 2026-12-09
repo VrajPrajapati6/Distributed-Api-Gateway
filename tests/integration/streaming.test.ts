@@ -102,9 +102,42 @@ describe('Streaming & large payload forwarding', () => {
 
       await new Promise((r) => setTimeout(r, 60));
       expect(upstreamSawAbort).toBe(true);
+      expect(gateway.registry.getService('echo-service')!.instances[0]!.activeConnections).toBe(0);
     } finally {
       await gateway.stop();
       await echoService.stop();
+    }
+  });
+
+  it('releases activeConnections cleanly when upstream drops response mid-stream', async () => {
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'text/plain', 'Transfer-Encoding': 'chunked' });
+      res.write('partial-chunk');
+      setTimeout(() => res.socket?.destroy(), 20);
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const port = (server.address() as { port: number }).port;
+
+    const config = validateGatewayConfig({
+      server: { host: '127.0.0.1', port: 0, logLevel: 'silent', maxConcurrentRequests: 5 },
+      services: {
+        broken: { name: 'broken', maxConcurrentRequests: 2, instances: [{ id: 'b1', url: `http://127.0.0.1:${port}` }] },
+      },
+      routes: [{ id: 'broken', pathPrefix: '/broken', service: 'broken' }],
+    });
+
+    const gateway = new GatewayServer({ config });
+    const addr = await gateway.start();
+
+    try {
+      await expect(fetch(`http://${addr.host}:${addr.port}/broken`).then((r) => r.text())).rejects.toThrow();
+      await new Promise((r) => setTimeout(r, 30));
+      expect(gateway.admissionController.getGatewayActive()).toBe(0);
+      expect(gateway.admissionController.getServiceActive('broken')).toBe(0);
+      expect(gateway.registry.getService('broken')!.instances[0]!.activeConnections).toBe(0);
+    } finally {
+      await gateway.stop();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 });
