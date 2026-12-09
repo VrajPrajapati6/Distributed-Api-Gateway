@@ -39,5 +39,19 @@ export class LoadBalancer implements UpstreamSelector {
     instance.activeConnections = Math.max(0, instance.activeConnections - 1);
   }
 
+  private selectRoundRobin(serviceName: string, instances: readonly UpstreamInstance[]): UpstreamInstance | undefined {
+    const len = instances.length;
+    const start = (this.rrIndex.get(serviceName) ?? 0) % len;
+
+    for (let offset = 0; offset < len; offset++) {
+      const idx = (start + offset) % len;
+      const candidate = instances[idx];
+      if (candidate?.healthy) {
+        this.rrIndex.set(serviceName, (idx + 1) % len);
+        return candidate;
+      }
+    }
+    return undefined;
+  }
 
 }
