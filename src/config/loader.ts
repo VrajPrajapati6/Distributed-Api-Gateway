@@ -2,11 +2,13 @@ import { readFile } from 'node:fs/promises';
 import type { LogLevel } from '../utils/logger.js';
 import type {
   ApiKeyConfig,
+  CircuitBreakerConfig,
   GatewayConfig,
   HealthCheckConfig,
   LoadBalancingStrategy,
   RateLimitConfig,
   RateLimitStrategy,
+  RetryConfig,
   RouteConfig,
   SecurityConfig,
   ServerConfig,
@@ -105,7 +107,43 @@ export function applyEnvOverrides(
     };
   }
 
-  return { ...input, loadBalancing, ewmaAlpha, healthCheck, server, security, rateLimit };
+  let circuitBreaker = input.circuitBreaker ? { ...input.circuitBreaker } : undefined;
+  if (
+    env.GATEWAY_CIRCUIT_BREAKER_ENABLED !== undefined ||
+    env.GATEWAY_CIRCUIT_BREAKER_FAILURE_THRESHOLD !== undefined ||
+    env.GATEWAY_CIRCUIT_BREAKER_COOLDOWN_MS !== undefined ||
+    env.GATEWAY_CIRCUIT_BREAKER_HALF_OPEN_PROBES !== undefined
+  ) {
+    circuitBreaker = {
+      ...(circuitBreaker ?? {}),
+      enabled: env.GATEWAY_CIRCUIT_BREAKER_ENABLED !== undefined
+        ? env.GATEWAY_CIRCUIT_BREAKER_ENABLED === 'true'
+        : (circuitBreaker?.enabled ?? true),
+      ...(env.GATEWAY_CIRCUIT_BREAKER_FAILURE_THRESHOLD !== undefined && { failureThreshold: Number(env.GATEWAY_CIRCUIT_BREAKER_FAILURE_THRESHOLD) }),
+      ...(env.GATEWAY_CIRCUIT_BREAKER_COOLDOWN_MS !== undefined && { cooldownMs: Number(env.GATEWAY_CIRCUIT_BREAKER_COOLDOWN_MS) }),
+      ...(env.GATEWAY_CIRCUIT_BREAKER_HALF_OPEN_PROBES !== undefined && { halfOpenMaxProbes: Number(env.GATEWAY_CIRCUIT_BREAKER_HALF_OPEN_PROBES) }),
+    };
+  }
+
+  let retry = input.retry ? { ...input.retry } : undefined;
+  if (
+    env.GATEWAY_RETRY_ENABLED !== undefined ||
+    env.GATEWAY_RETRY_MAX_RETRIES !== undefined ||
+    env.GATEWAY_RETRY_BASE_DELAY_MS !== undefined ||
+    env.GATEWAY_RETRY_MAX_DELAY_MS !== undefined
+  ) {
+    retry = {
+      ...(retry ?? {}),
+      enabled: env.GATEWAY_RETRY_ENABLED !== undefined
+        ? env.GATEWAY_RETRY_ENABLED === 'true'
+        : (retry?.enabled ?? true),
+      ...(env.GATEWAY_RETRY_MAX_RETRIES !== undefined && { maxRetries: Number(env.GATEWAY_RETRY_MAX_RETRIES) }),
+      ...(env.GATEWAY_RETRY_BASE_DELAY_MS !== undefined && { baseDelayMs: Number(env.GATEWAY_RETRY_BASE_DELAY_MS) }),
+      ...(env.GATEWAY_RETRY_MAX_DELAY_MS !== undefined && { maxDelayMs: Number(env.GATEWAY_RETRY_MAX_DELAY_MS) }),
+    };
+  }
+
+  return { ...input, loadBalancing, ewmaAlpha, healthCheck, circuitBreaker, retry, server, security, rateLimit };
 }
 
 export function validateGatewayConfig(input: GatewayConfigInput): GatewayConfig {
@@ -133,6 +171,8 @@ export function validateGatewayConfig(input: GatewayConfigInput): GatewayConfig 
     throw new Error('Invalid config: ewmaAlpha must be in (0, 1]');
   }
   if (input.healthCheck) validateHealthCheck(input.healthCheck);
+  if (input.circuitBreaker) validateCircuitBreaker(input.circuitBreaker, 'circuitBreaker');
+  if (input.retry) validateRetry(input.retry, 'retry');
   if (input.defaultTenantMaxConcurrentRequests !== undefined) {
     assertPositiveInt(input.defaultTenantMaxConcurrentRequests, 'defaultTenantMaxConcurrentRequests');
   }
@@ -167,6 +207,8 @@ export function validateGatewayConfig(input: GatewayConfigInput): GatewayConfig 
     if (svc.healthCheckPath !== undefined && !svc.healthCheckPath.startsWith('/')) {
       throw new Error(`Invalid config: services.${name}.healthCheckPath must start with "/"`);
     }
+    if (svc.circuitBreaker) validateCircuitBreaker(svc.circuitBreaker, `services.${name}.circuitBreaker`);
+    if (svc.retry) validateRetry(svc.retry, `services.${name}.retry`);
     if (svc.loadBalancing !== undefined) validateLoadBalancing(svc.loadBalancing, `services.${name}.loadBalancing`);
     services[key] = { ...svc, name };
   }
@@ -188,6 +230,8 @@ export function validateGatewayConfig(input: GatewayConfigInput): GatewayConfig 
     loadBalancing: input.loadBalancing ?? 'round-robin',
     ewmaAlpha: input.ewmaAlpha ?? 0.3,
     healthCheck: input.healthCheck,
+    circuitBreaker: input.circuitBreaker,
+    retry: input.retry,
     server,
     security: input.security,
     rateLimit: input.rateLimit,
@@ -208,6 +252,25 @@ function validateHealthCheck(cfg: HealthCheckConfig): void {
   if (cfg.timeoutMs !== undefined) assertPositive(cfg.timeoutMs, 'healthCheck.timeoutMs');
   if (cfg.failureThreshold !== undefined) assertPositiveInt(cfg.failureThreshold, 'healthCheck.failureThreshold');
   if (cfg.recoveryThreshold !== undefined) assertPositiveInt(cfg.recoveryThreshold, 'healthCheck.recoveryThreshold');
+}
+
+function validateCircuitBreaker(cfg: CircuitBreakerConfig, label: string): void {
+  if (typeof cfg.enabled !== 'boolean') throw new Error(`Invalid config: ${label}.enabled must be a boolean`);
+  if (cfg.failureThreshold !== undefined) assertPositiveInt(cfg.failureThreshold, `${label}.failureThreshold`);
+  if (cfg.cooldownMs !== undefined) assertPositive(cfg.cooldownMs, `${label}.cooldownMs`);
+  if (cfg.halfOpenMaxProbes !== undefined) assertPositiveInt(cfg.halfOpenMaxProbes, `${label}.halfOpenMaxProbes`);
+}
+
+function validateRetry(cfg: RetryConfig, label: string): void {
+  if (typeof cfg.enabled !== 'boolean') throw new Error(`Invalid config: ${label}.enabled must be a boolean`);
+  if (cfg.maxRetries !== undefined && (typeof cfg.maxRetries !== 'number' || !Number.isInteger(cfg.maxRetries) || cfg.maxRetries < 0)) {
+    throw new Error(`Invalid config: ${label}.maxRetries must be a non-negative integer`);
+  }
+  if (cfg.baseDelayMs !== undefined) assertPositive(cfg.baseDelayMs, `${label}.baseDelayMs`);
+  if (cfg.maxDelayMs !== undefined) assertPositive(cfg.maxDelayMs, `${label}.maxDelayMs`);
+  if (cfg.baseDelayMs !== undefined && cfg.maxDelayMs !== undefined && cfg.maxDelayMs < cfg.baseDelayMs) {
+    throw new Error(`Invalid config: ${label}.maxDelayMs must be >= baseDelayMs`);
+  }
 }
 
 function assertPositiveInt(value: number, label: string): void {

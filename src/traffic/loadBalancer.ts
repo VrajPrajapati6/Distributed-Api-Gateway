@@ -2,42 +2,61 @@ import type { LoadBalancingStrategy } from '../config/types.js';
 import type { RequestContext } from '../core/context.js';
 import { ServiceUnavailableError } from '../core/errors.js';
 import type { RegisteredService, StaticServiceRegistry, UpstreamInstance, UpstreamSelector } from '../core/registry.js';
+import type { CircuitBreaker } from './circuitBreaker.js';
 
-/** Distributes requests across healthy instances, tracking active counts and EWMA latency. */
+/** Distributes requests across healthy, circuit-eligible instances and tracks active counts + EWMA. */
 export class LoadBalancer implements UpstreamSelector {
   private readonly rrIndex = new Map<string, number>();
+  private readonly activeProbes = new WeakSet<RequestContext>();
 
   constructor(
     private readonly registry: StaticServiceRegistry,
     private readonly getDefaultStrategy: () => LoadBalancingStrategy = () => 'round-robin',
-    private readonly getEwmaAlpha: () => number = () => 0.3
+    private readonly getEwmaAlpha: () => number = () => 0.3,
+    private readonly circuitBreaker?: CircuitBreaker
   ) {}
 
   getService(serviceName: string): RegisteredService | undefined {
     return this.registry.getService(serviceName);
   }
 
-  selectInstance(serviceName: string, _ctx?: RequestContext): UpstreamInstance {
+  selectInstance(
+    serviceName: string,
+    ctx?: RequestContext,
+    excludeIds?: ReadonlySet<string>
+  ): UpstreamInstance {
     const service = this.registry.getService(serviceName);
     if (!service || service.instances.length === 0) {
       throw new ServiceUnavailableError(`No healthy instances available for service "${serviceName}"`, { serviceName });
     }
 
     const strategy = service.loadBalancing ?? this.getDefaultStrategy();
-    const selected = strategy === 'least-connections'
-      ? this.selectLeastConnections(service.instances)
-      : this.selectRoundRobin(serviceName, service.instances);
+    let selected = strategy === 'least-connections'
+      ? this.selectLeastConnections(service.instances, excludeIds)
+      : this.selectRoundRobin(serviceName, service.instances, excludeIds);
 
-    if (!selected) {
-      throw new ServiceUnavailableError(`No healthy instances available for service "${serviceName}"`, { serviceName });
+    // If all eligible instances were already tried on an earlier retry, allow retrying an eligible one.
+    if (!selected && excludeIds && excludeIds.size > 0) {
+      selected = strategy === 'least-connections'
+        ? this.selectLeastConnections(service.instances)
+        : this.selectRoundRobin(serviceName, service.instances);
     }
 
+    if (!selected) {
+      throw new ServiceUnavailableError(`No eligible instances available for service "${serviceName}"`, { serviceName });
+    }
+
+    const isProbe = this.circuitBreaker?.acquire(selected) ?? false;
+    if (isProbe && ctx) this.activeProbes.add(ctx);
     selected.activeConnections += 1;
     return selected;
   }
 
-  releaseInstance(instance: UpstreamInstance): void {
+  releaseInstance(instance: UpstreamInstance, ctx?: RequestContext): void {
     instance.activeConnections = Math.max(0, instance.activeConnections - 1);
+    if (ctx && this.activeProbes.delete(ctx)) {
+      this.circuitBreaker?.releaseProbe(instance);
+    }
   }
 
   reset(): void {
@@ -54,14 +73,22 @@ export class LoadBalancer implements UpstreamSelector {
     instance.ewmaLatencyMs = alpha * sample + (1 - alpha) * instance.ewmaLatencyMs;
   }
 
-  private selectRoundRobin(serviceName: string, instances: readonly UpstreamInstance[]): UpstreamInstance | undefined {
+  private isEligible(candidate: UpstreamInstance): boolean {
+    return candidate.healthy && (!this.circuitBreaker || this.circuitBreaker.canAccept(candidate));
+  }
+
+  private selectRoundRobin(
+    serviceName: string,
+    instances: readonly UpstreamInstance[],
+    excludeIds?: ReadonlySet<string>
+  ): UpstreamInstance | undefined {
     const len = instances.length;
     const start = (this.rrIndex.get(serviceName) ?? 0) % len;
 
     for (let offset = 0; offset < len; offset++) {
       const idx = (start + offset) % len;
       const candidate = instances[idx];
-      if (candidate?.healthy) {
+      if (candidate && this.isEligible(candidate) && !excludeIds?.has(candidate.id)) {
         this.rrIndex.set(serviceName, (idx + 1) % len);
         return candidate;
       }
@@ -69,10 +96,13 @@ export class LoadBalancer implements UpstreamSelector {
     return undefined;
   }
 
-  private selectLeastConnections(instances: readonly UpstreamInstance[]): UpstreamInstance | undefined {
+  private selectLeastConnections(
+    instances: readonly UpstreamInstance[],
+    excludeIds?: ReadonlySet<string>
+  ): UpstreamInstance | undefined {
     let best: UpstreamInstance | undefined;
     for (const candidate of instances) {
-      if (!candidate.healthy) continue;
+      if (!this.isEligible(candidate) || excludeIds?.has(candidate.id)) continue;
       if (!best || candidate.activeConnections < best.activeConnections) {
         best = candidate;
         continue;

@@ -1,4 +1,4 @@
-import type { ConnectionPoolConfig, LoadBalancingStrategy, ServiceConfig } from '../config/types.js';
+import type { CircuitBreakerConfig, ConnectionPoolConfig, LoadBalancingStrategy, RetryConfig, ServiceConfig } from '../config/types.js';
 import type { RequestContext } from './context.js';
 import { ServiceUnavailableError } from './errors.js';
 
@@ -17,6 +17,8 @@ export interface RegisteredService {
   readonly instances: UpstreamInstance[];
   readonly loadBalancing?: LoadBalancingStrategy;
   readonly healthCheckPath?: string;
+  readonly circuitBreaker?: CircuitBreakerConfig;
+  readonly retry?: RetryConfig;
   readonly maxConcurrentRequests?: number;
   readonly timeoutMs?: number;
   readonly connectTimeoutMs?: number;
@@ -25,8 +27,8 @@ export interface RegisteredService {
 }
 
 export interface UpstreamSelector {
-  selectInstance(serviceName: string, ctx: RequestContext): UpstreamInstance;
-  releaseInstance?(instance: UpstreamInstance): void;
+  selectInstance(serviceName: string, ctx?: RequestContext, excludeIds?: ReadonlySet<string>): UpstreamInstance;
+  releaseInstance?(instance: UpstreamInstance, ctx?: RequestContext): void;
   recordLatency?(instance: UpstreamInstance, latencyMs: number): void;
   getService(serviceName: string): RegisteredService | undefined;
 }
@@ -52,6 +54,8 @@ export class StaticServiceRegistry implements UpstreamSelector {
       })),
       loadBalancing: config.loadBalancing,
       healthCheckPath: config.healthCheckPath,
+      circuitBreaker: config.circuitBreaker,
+      retry: config.retry,
       maxConcurrentRequests: config.maxConcurrentRequests,
       timeoutMs: config.timeoutMs,
       connectTimeoutMs: config.connectTimeoutMs,

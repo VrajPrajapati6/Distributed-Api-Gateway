@@ -22,9 +22,9 @@ Part 1 establishes the **Gateway Core Engine** across seven foundational enginee
 7. **Concurrency, Timeouts & Resource Management** — Non-blocking asynchronous I/O, backpressure via `stream.pipe`, `AbortController` disconnect/timeout propagation, connection timeouts (`connectTimeoutMs`), isolated per-request error boundaries, and graceful connection draining on shutdown.
 
 ### Scope & Limitations (Intentional Boundaries)
-Section 1 (Gateway Core Engine) and Section 2 (Intelligent Traffic Management, Parts 1–5) are complete. Later-phase features remain deferred:
+Section 1 (Gateway Core Engine), Section 2 (Intelligent Traffic Management, Parts 1–5), and Section 3 Parts 1–2 (Circuit Breaker and Retry Mechanism) are complete. Later-phase features remain deferred:
 - No Sliding Window / Fixed Window / Leaky Bucket / GCRA rate limiters, Weighted/P2C/Consistent-Hashing load balancers, or Deficit Round Robin / WFQ scheduling.
-- No In-Memory LRU Cache, Single-Flight coalescing, Circuit Breaker state machines, or automatic retries (Section 3).
+- No In-Memory LRU Cache or Single-Flight cache stampede protection (Section 3, Parts 3–4).
 - No Redis, PostgreSQL, or multi-gateway distributed coordination (Section 4).
 - No Prometheus/Grafana/OpenTelemetry exporters or Docker deployment (Section 5).
 
@@ -50,9 +50,8 @@ flowchart TD
         MW9["9. tenantConcurrencyMiddleware (429)"]
         MW10["10. timeoutMiddleware (AbortController)"]
         MW11["11. [Optional routeStageMiddlewares]"]
-        MW12["12. serviceAdmissionMiddleware (503)"]
-        MW13["13. proxyHandlerMiddleware (LB select + EWMA)"]
-        MW1 --> MW2 --> MW3 --> MW4 --> MW5 --> MW6 --> MW7 --> MW8 --> MW9 --> MW10 --> MW11 --> MW12 --> MW13
+        MW12["12. proxyHandlerMiddleware (Retry + Service Admission + CB + LB + EWMA)"]
+        MW1 --> MW2 --> MW3 --> MW4 --> MW5 --> MW6 --> MW7 --> MW8 --> MW9 --> MW10 --> MW11 --> MW12
     end
 
     MW5 --> Admission["AdmissionController (src/traffic/admissionController.ts)"]
@@ -61,10 +60,13 @@ flowchart TD
     MW7 --> Auth["Security Module (verifyJwt / verifyApiKey / tenantId / RBAC)"]
     MW8 --> Limiter["TokenBucketLimiter (src/traffic/tokenBucket.ts)"]
     MW9 --> TenantLimiter["TenantConcurrencyLimiter (src/traffic/tenantLimiter.ts)"]
-    MW13 --> LoadBalancer["LoadBalancer (RR / Least Connections + EWMA)"]
+    MW12 --> LoadBalancer["LoadBalancer (RR / Least Connections + EWMA)"]
+    MW12 --> CircuitBreaker["CircuitBreaker (CLOSED / OPEN / HALF_OPEN)"]
+    MW12 --> Retry["Retry Policy (Backoff + Jitter)"]
+    LoadBalancer --> CircuitBreaker
     LoadBalancer --> Registry["StaticServiceRegistry (Health & Instances)"]
     HealthChecker["HealthChecker (Active HTTP /health)"] -.-> Registry
-    MW13 --> Transport["HttpProxyClient (UpstreamTransport)"]
+    MW12 --> Transport["HttpProxyClient (UpstreamTransport)"]
     Transport --> Pool["AgentPool (Keep-Alive HTTP/HTTPS Pools)"]
 
     Pool --> S1["User Service (:4001)"]
@@ -126,12 +128,12 @@ sequenceDiagram
                     P->>P: 9. tenantConcurrency: check & acquire tenant slot
                     P->>T: 10. timeout: arm deadline timer on ctx.abortController
                     P->>P: 11. [Optional routeStageMiddlewares]
-                    P->>P: 12. serviceAdmission: acquire service slot right before proxy
-                    P->>HP: 13. proxyHandler: selectInstance() + forward + recordLatency()
+                    P->>HP: 12. proxyHandler: retry loop -> serviceAdmission -> selectInstance(CB) -> forward
                     HP->>B: Reuse pooled keep-alive socket + stream req body
-                    B-->>HP: Upstream status, headers, response stream
+                    B-->>HP: Upstream status, headers, response stream (or retryable 502/503/504/error)
+                    HP-->>HP: Update CircuitBreaker + EWMA; release attempt service/LB slots before backoff
                     HP-->>C: writeHead + stream proxyRes directly to res
-                    HP-->>P: finally: release activeConnections, service slot, tenant slot, gateway slot
+                    HP-->>P: finally: release tenant slot, gateway slot
                     P-->>P: 2. requestLogger finally: emit structured JSON log
                 end
             end
@@ -144,8 +146,8 @@ sequenceDiagram
 2. **`requestLogger` wraps `errorHandler`** (outermost `try/finally` around `errorHandler`'s `try/catch`) so `401`, `403`, `404`, `405`, `429`, `502`, `503`, and `504` responses log their true final status code.
 3. **`gatewayAdmission` runs after `gatewayHealth`** so `/_gateway/health` probes remain responsive even when API traffic hits `server.maxConcurrentRequests`, while unauthenticated floods are still bounded at the gateway perimeter before deeper work.
 4. **`routeResolver` runs before `auth` without touching backends** because route policies (`route.config.auth`) live on the matched route; it populates `ctx.route` and `ctx.upstreamPath` without selecting an instance or incrementing `activeConnections`.
-5. **`auth` runs before `rateLimit`, `tenantConcurrency`, `serviceAdmission`, and `proxyHandler`**, ensuring unauthenticated (`401`) or unauthorized (`403`) requests never consume tenant buckets, tenant concurrency, service admission slots, Round Robin cursors, or backend `activeConnections`. (Running `rateLimit` post-auth lets `apiKey` and `tenant` strategies use verified identities without double-counting requests.)
-6. **`serviceAdmission` runs after `routeStageMiddlewares` immediately before `proxyHandler`**, so optional pre-proxy middlewares that reject or delay requests never hold upstream service capacity unnecessarily, and service/instance capacity stays reserved until the streamed response body finishes or terminates.
+5. **`auth` runs before `rateLimit`, `tenantConcurrency`, and `proxyHandler`**, ensuring unauthenticated (`401`) or unauthorized (`403`) requests never consume tenant buckets, tenant concurrency, service admission slots, Round Robin cursors, or backend `activeConnections`. (Running `rateLimit` post-auth lets `apiKey` and `tenant` strategies use verified identities without double-counting requests.)
+6. **Per-attempt `serviceAdmission`, `CircuitBreaker`, `LoadBalancer`, and `Retry` run inside `proxyHandlerMiddleware`** (stage 12, after `routeStageMiddlewares`), so rejected pre-proxy requests never occupy service capacity, failed retry attempts release service/LB slots before sleeping in backoff, and `CircuitBreaker` / `activeConnections` stay accurate per upstream attempt.
 
 ---
 
@@ -394,6 +396,40 @@ Example configuration:
 
 ---
 
+## E2. Performance & Reliability Engine (Section 3, Parts 1–2)
+
+Section 3 adds upstream fault isolation and bounded transient-failure recovery inside the existing single-process gateway.
+
+### Part 1 — Per-Instance Circuit Breaker (`src/traffic/circuitBreaker.ts`)
+- **State Machine (`CLOSED` -> `OPEN` -> `HALF_OPEN` -> `CLOSED`):**
+  - **`CLOSED`:** Traffic flows normally; consecutive upstream failures increment `failureCount`, and a successful upstream request resets `failureCount` to `0`. Reaching `failureThreshold` opens the circuit until `Date.now() + cooldownMs` (backed by monotonic elapsed checks via `Date.now()` cooldown comparison).
+  - **`OPEN`:** Immediately rejects traffic to that instance without calling the backend or acquiring its active-connection slot. Once cooldown elapses, the next eligibility check transitions the state to `HALF_OPEN`.
+  - **`HALF_OPEN`:** Limits concurrent recovery probes to `halfOpenMaxProbes` (tracked atomically via `activeProbes` and a per-request `WeakSet` release guard). Probe success closes the circuit and resets failures; probe failure immediately reopens it and restarts the cooldown timer.
+- **Per-Instance Isolation & `WeakMap` Lifecycle:** State is keyed per `UpstreamInstance` object inside a `WeakMap` (`WeakMap<UpstreamInstance, CircuitEntry>`), so one failing backend instance never trips sibling instances of the same service, and removed instances are automatically garbage-collected (`clear()` also resets all state on `reloadConfig()` and `stop()`).
+- **Failure Classification:** Upstream connection/request errors (`BadGatewayError` / `502`), upstream timeouts (`GatewayTimeoutError` / `504`), and upstream `5xx` responses count as failures. Client `4xx` responses, client disconnects (`ClientAbortedError`), and pre-backend rejections (`401`, `403`, `429`, gateway/service `503` admission) never trip the circuit.
+- **HealthChecker & LoadBalancer Separation:** `HealthChecker` tracks background `/health` liveness (`instance.healthy`), whereas `CircuitBreaker` reacts strictly to live customer request outcomes. `LoadBalancer` requires an instance to be both healthy and `circuitBreaker.canAccept()`/`acquire()`, skipping open circuits without advancing the Round Robin cursor unnecessarily and returning `503` if no eligible instances exist.
+
+### Part 2 — Bounded Retry Mechanism (`src/traffic/retry.ts` + `src/middleware/core.ts`)
+- **Conservative Replayability Rules (`isRequestRetryable`):** Retries apply only to bodyless idempotent/safe allowlisted methods (`GET`, `HEAD`, `OPTIONS`, `PUT`, `DELETE`) when `content-length` is `0`/absent and `transfer-encoding` is absent. `POST`, `PATCH`, and requests carrying payloads are never buffered or retried.
+- **Retryable Outcomes & Hard Exclusions:** Retries trigger only on transient upstream errors (`502` / `BadGatewayError`, `504` / `GatewayTimeoutError`, retryable `ECONNRESET`/`ECONNREFUSED`/`ETIMEDOUT` errors) and HTTP `502`/`503`/`504` responses intercepted before downstream headers are committed (`suppressStatuses`). Client `4xx` responses, auth failures (`401`/`403`), rate/tenant rejections (`429`), gateway admission `503`, service admission `503` (unless only downstream upstream returned `503`), client disconnects (`ctx.abortController.signal.aborted`), and already-committed streamed responses are never retried.
+- **Bounded Attempts, Instance Rotation & Exponential Backoff:** Configured via `maxRetries` (up to `1 + maxRetries` total attempts), using full-jitter exponential backoff (`Math.random() * min(maxDelayMs, baseDelayMs * 2^attempt)`) interrupted immediately by `ctx.abortController.signal`. Each retry prefers another healthy, circuit-eligible instance via `excludeIds` when available.
+- **Safe Resource & Accounting Lifecycle:** Gateway admission, rate-limit tokens, and tenant concurrency slots are acquired once per incoming HTTP request. Inside `proxyHandlerMiddleware`, each upstream attempt independently acquires and `finally`-releases its `serviceAdmission` slot, `activeConnections`, and any `HALF_OPEN` probe slot **before** sleeping in backoff, preventing resource leaks and avoiding double-counting. EWMA latency is recorded only on non-`5xx` completions.
+
+Example configuration (`circuitBreaker` and `retry` can be set globally or per service):
+```json
+{
+  "circuitBreaker": { "enabled": true, "failureThreshold": 5, "cooldownMs": 10000, "halfOpenMaxProbes": 1 },
+  "retry": { "enabled": true, "maxRetries": 2, "baseDelayMs": 50, "maxDelayMs": 1000 }
+}
+```
+
+| Mechanism | Responsibility | Complexity & State | Safety Guarantees |
+|---|---|---|---|
+| **Circuit Breaker** (`circuitBreaker.ts`) | Per-instance `CLOSED`/`OPEN`/`HALF_OPEN` fault isolation | $O(1)$ `WeakMap` lookup/transition | Independent of `HealthChecker`; ignores `4xx`/client abort |
+| **Retry Policy** (`retry.ts`) | Bounded retries + full-jitter exponential backoff | $O(1)$ delay + `O(N)` excluded selection | Bodyless allowlist only; respects overall deadline; no slot leaks |
+
+---
+
 ## F. CS Fundamentals and System Design Mapping
 
 | Concept | Where It Is Used | Why It Is Used |
@@ -455,8 +491,10 @@ API-Infra/
 │   │   └── auth.ts                     # HS256 JWT verifier, SHA-256 API key verifier, RBAC
 │   ├── traffic/
 │   │   ├── admissionController.ts        # Gateway-wide & per-service concurrent admission caps
+│   │   ├── circuitBreaker.ts             # Per-instance CLOSED/OPEN/HALF_OPEN circuit breaker
 │   │   ├── healthChecker.ts              # Active HTTP /health probing + failure/recovery thresholds
-│   │   ├── loadBalancer.ts             # Round Robin, Least Connections, active counts & EWMA latency
+│   │   ├── loadBalancer.ts             # Round Robin, Least Connections, EWMA & CB integration
+│   │   ├── retry.ts                      # Replayability checks, retryable errors & jittered backoff
 │   │   ├── tenantLimiter.ts            # Per-tenant in-flight concurrency tracking
 │   │   └── tokenBucket.ts              # TokenBucketLimiter (ip / apiKey / route / tenant)
 │   ├── utils/
@@ -466,17 +504,20 @@ API-Infra/
     ├── unit/
     │   ├── admissionController.test.ts # Gateway & service admission limits and release guards
     │   ├── auth.test.ts                # JWT, API key, tenantId, and 401 vs 403 RBAC tests
+    │   ├── circuitBreaker.test.ts      # CLOSED/OPEN/HALF_OPEN transitions, LB integration & clear()
     │   ├── config.test.ts              # Env overrides, validation, and dynamic registry tests
     │   ├── headers.test.ts             # Hop-by-hop stripping, Host, X-Forwarded-*, Via tests
     │   ├── healthChecker.test.ts       # Failure/recovery thresholds, timeouts, non-overlapping probes
     │   ├── loadBalancer.test.ts        # Round Robin, Least Connections, EWMA tie-breaking, active counts
     │   ├── pipeline.test.ts            # Onion ordering, short-circuit, error propagation, double-next
+    │   ├── retry.test.ts               # Replayability, retryable errors, backoff jitter & abort cancellation
     │   ├── router.test.ts              # Priority ranking, params, wildcards, 405, dynamic routes
     │   ├── tenantLimiter.test.ts       # Per-tenant concurrency limits and safe non-negative release
     │   └── tokenBucket.test.ts         # Token refill, capacity cap, Retry-After, eviction, tenant keys
     └── integration/
         ├── testHarness.ts              # Ephemeral-port gateway + 5-service test harness
         ├── admissionControl.test.ts    # Live 503 gateway/service caps + cleanup across failures
+        ├── circuitBreakerAndRetry.test.ts # Live circuit trip/recovery, retries, deadline & abort cleanup
         ├── gateway.test.ts             # Health, CRUD methods across all 5 services, custom middleware
         ├── healthAndLatency.test.ts    # Active health failover/recovery + live EWMA tie-breaking
         ├── loadBalancer.test.ts        # Multi-instance RR/LC routing, 503 failover, failure count cleanup
@@ -526,6 +567,14 @@ npm run build
 | `GATEWAY_HEALTH_CHECK_ENABLED` | Enable active HTTP health checks | `true` (in `routes.json`) |
 | `GATEWAY_HEALTH_CHECK_INTERVAL_MS` | Probe interval in milliseconds | `5000` |
 | `GATEWAY_HEALTH_CHECK_TIMEOUT_MS` | Per-probe HTTP timeout in milliseconds | `1000` |
+| `GATEWAY_CIRCUIT_BREAKER_ENABLED` | Enable per-instance circuit breaker | `true` (in `routes.json`) |
+| `GATEWAY_CIRCUIT_BREAKER_FAILURE_THRESHOLD` | Consecutive failures to trip open | `5` (in `routes.json`) |
+| `GATEWAY_CIRCUIT_BREAKER_COOLDOWN_MS` | Open-state cooldown before probe (ms) | `10000` (in `routes.json`) |
+| `GATEWAY_CIRCUIT_BREAKER_HALF_OPEN_PROBES` | Max concurrent half-open probes | `1` (in `routes.json`) |
+| `GATEWAY_RETRY_ENABLED` | Enable bounded upstream retries | `true` (in `routes.json`) |
+| `GATEWAY_RETRY_MAX_RETRIES` | Max retry attempts after initial attempt | `2` (in `routes.json`) |
+| `GATEWAY_RETRY_BASE_DELAY_MS` | Base exponential backoff delay (ms) | `50` (in `routes.json`) |
+| `GATEWAY_RETRY_MAX_DELAY_MS` | Maximum capped backoff delay (ms) | `1000` (in `routes.json`) |
 
 ### Running Locally (Two Terminals)
 1. Start the five lightweight backend services (`:4001`–`:4005`):
@@ -586,7 +635,9 @@ npx vitest run tests/integration  # Run real-HTTP integration tests only
 ```
 
 ### Verified Scenarios
-- **Unit Tests (10 files, 39 tests):**
+- **Unit Tests (12 files, 46 tests):**
+  - `circuitBreaker.test.ts`: `CLOSED`/`OPEN`/`HALF_OPEN` transitions, `halfOpenMaxProbes` concurrency limit, `4xx` exclusion, `LoadBalancer` integration, and `clear()`.
+  - `retry.test.ts`: Bodyless allowlist replayability, retryable vs non-retryable error filtering, exponential backoff + full jitter bounds, and `AbortSignal` wakeup.
   - `admissionController.test.ts`: Gateway & per-service capacity limits, `503` rejection, zero double-release and non-negative clamping.
   - `healthChecker.test.ts`: Failure/recovery thresholds, probe timeout handling, non-overlapping check guard.
   - `tenantLimiter.test.ts`: Per-tenant concurrency enforcement, tenant isolation, non-negative release.
@@ -594,10 +645,11 @@ npx vitest run tests/integration  # Run real-HTTP integration tests only
   - `tokenBucket.test.ts`: Token consumption, empty rejection, monotonic refill, capacity cap, `Retry-After` math, idle/LRU eviction, safe key derivation (`ip`, `apiKey`, `route`, `tenant`).
   - `router.test.ts`: Exact > `:param` > prefix > `*` wildcard specificity, boundary safety, `405` allowed methods, runtime registration/unregistration, path rewriting.
   - `auth.test.ts`: HS256 JWT validation, `exp`/`iss`/`aud`, tampered signatures, SHA-256 API key validation + expiration, `tenantId` validation, `401` vs `403` RBAC separation.
-  - `config.test.ts`: `GATEWAY_*` env overrides, validation (`rateLimit`, `loadBalancing`, `ewmaAlpha`, `healthCheck`, `tenants`), instance health toggle, deregistration.
+  - `config.test.ts`: `GATEWAY_*` env overrides, validation (`rateLimit`, `loadBalancing`, `ewmaAlpha`, `healthCheck`, `tenants`, `circuitBreaker`, `retry`), instance health toggle, deregistration.
   - `headers.test.ts`: Standard + `Connection`-nominated hop-by-hop stripping, spoofed `X-Auth-*`/`X-Tenant-Id` removal, `Host` preservation, `X-Forwarded-*`, `Via`, correlation IDs.
   - `pipeline.test.ts`: Onion execution order, short-circuiting with outer unwinding, error propagation, double-`next()` guard.
-- **Integration Tests (10 files, 33 real-socket HTTP tests):**
+- **Integration Tests (11 files, 36 real-socket HTTP tests):**
+  - `circuitBreakerAndRetry.test.ts`: Live `5xx` circuit trip, sibling instance isolation, independence from `HealthChecker`, `HALF_OPEN` probe recovery, retry failover on `503` without extra tenant tokens, non-retry on `POST`/`4xx`, deadline expiry, client disconnect abort, and zero counter leaks.
   - `admissionControl.test.ts`: Live gateway & per-service `503` caps, `/_gateway/health` bypass, independent service isolation, Round Robin cursor integrity on `503`, `serviceAdmission` acquired after `routeStageMiddlewares` and held through streamed bodies, cleanup across `502`/`504`/disconnect.
   - `healthAndLatency.test.ts`: Active HTTP `/health` failover, automatic recovery, probe timeouts, clean probe stop on `GatewayServer.stop()`, live EWMA latency tracking and Least Connections fast-instance preference.
   - `multiTenant.test.ts`: Verified `tenantId` (spoofed header overwritten), independent per-tenant rate limits, per-tenant concurrency caps (`429`) without blocking other tenants, counter cleanup on `502`/`504`/disconnect.
@@ -611,8 +663,9 @@ npx vitest run tests/integration  # Run real-HTTP integration tests only
 
 ### Known Limitations
 - JWT verification supports `HS256` symmetric secrets; asymmetric `RS256`/JWKS support is not included yet.
-- Rate limits, tenant concurrency counts, admission counters, and health-check states are in-memory per gateway process (distributed Redis state belongs to Section 4).
-- Passive outlier detection, circuit breakers, automatic retries, and caching belong to Section 3.
+- Rate limits, tenant concurrency counts, admission counters, circuit-breaker state, and health-check states are in-memory per gateway process (distributed Redis state belongs to Section 4).
+- Retries intentionally cover only bodyless `GET`/`HEAD`/`OPTIONS`/`PUT`/`DELETE` requests (`POST`/`PATCH` and requests with bodies are never buffered or retried) and provide bounded at-least-once recovery rather than exactly-once semantics.
+- In-memory response caching and cache stampede protection (Section 3, Parts 3–4) are deferred to the next milestone.
 - Route configuration is loaded from JSON/env and reloaded in memory via `reloadConfig()`; persistent versioned storage belongs to Section 4 (PostgreSQL).
 
 ---

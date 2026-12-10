@@ -14,6 +14,14 @@ import type { Router } from '../core/router.js';
 import type { UpstreamTransport } from '../proxy/httpProxy.js';
 import { authenticateRequest, authorizeIdentity } from '../security/auth.js';
 import type { AdmissionController } from '../traffic/admissionController.js';
+import type { CircuitBreaker } from '../traffic/circuitBreaker.js';
+import {
+  computeBackoffDelayMs,
+  isRequestRetryable,
+  isRetryableError,
+  RETRYABLE_UPSTREAM_STATUSES,
+  waitForBackoff,
+} from '../traffic/retry.js';
 import type { TenantConcurrencyLimiter } from '../traffic/tenantLimiter.js';
 import { buildRateLimitKey, type TokenBucketLimiter } from '../traffic/tokenBucket.js';
 import type { Logger } from '../utils/logger.js';
@@ -312,11 +320,13 @@ export function timeoutMiddleware(getConfig: () => GatewayConfig, selector: Upst
   };
 }
 
-/** Selects a healthy instance, forwards via UpstreamTransport, records EWMA latency, and releases activeConnections. */
+/** Terminal middleware handling per-attempt service admission, LB selection, circuit breaking, and retries. */
 export function proxyHandlerMiddleware(
   transport: UpstreamTransport,
   selector: UpstreamSelector,
-  getConfig: () => GatewayConfig
+  getConfig: () => GatewayConfig,
+  admission?: AdmissionController,
+  circuitBreaker?: CircuitBreaker
 ): Middleware {
   return {
     name: 'proxyHandler',
@@ -325,27 +335,88 @@ export function proxyHandlerMiddleware(
         throw new ServiceUnavailableError('No upstream route resolved for request');
       }
 
-      const instance = selector.selectInstance(ctx.route.config.service, ctx);
-      ctx.upstream = instance;
+      const cfg = getConfig();
+      const serviceName = ctx.route.config.service;
+      const service = selector.getService(serviceName);
+      const retryCfg = service?.retry ?? cfg.retry;
+      const canRetry = Boolean(retryCfg?.enabled) && isRequestRetryable(ctx.req, ctx.method);
+      const maxRetries = canRetry ? (retryCfg?.maxRetries ?? 2) : 0;
+      const baseDelayMs = retryCfg?.baseDelayMs ?? 50;
+      const maxDelayMs = retryCfg?.maxDelayMs ?? 1_000;
+      const serviceLimit = service?.maxConcurrentRequests;
+      const triedIds = new Set<string>();
 
-      let released = false;
-      try {
-        const service = selector.getService(ctx.route.config.service);
-        const startedAt = performance.now();
-        await transport.forward(ctx, {
-          target: instance,
-          upstreamPath: ctx.upstreamPath,
-          preserveHostHeader: ctx.route.config.preserveHostHeader ?? service?.preserveHostHeader ?? false,
-          connectTimeoutMs: service?.connectTimeoutMs ?? getConfig().server.connectTimeoutMs,
-          connectionPool: service?.connectionPool,
-        });
-        selector.recordLatency?.(instance, performance.now() - startedAt);
-      } finally {
-        if (!released) {
-          released = true;
-          selector.releaseInstance?.(instance);
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        if (ctx.abortController.signal.aborted) {
+          throw toAbortError(ctx.abortController.signal.reason);
+        }
+
+        if (admission && serviceLimit !== undefined && !admission.tryAcquireService(serviceName, serviceLimit)) {
+          throw new ServiceUnavailableError(`Service "${serviceName}" concurrent request capacity exceeded`, {
+            serviceName,
+            maxConcurrentRequests: serviceLimit,
+          });
+        }
+
+        const hasRemainingRetries = attempt < maxRetries;
+        let shouldBackoff = false;
+        let serviceReleased = false;
+
+        try {
+          const instance = selector.selectInstance(serviceName, ctx, triedIds);
+          ctx.upstream = instance;
+          ctx.upstreamStatusCode = undefined;
+          triedIds.add(instance.id);
+
+          let instanceReleased = false;
+          try {
+            const startedAt = performance.now();
+            await transport.forward(ctx, {
+              target: instance,
+              upstreamPath: ctx.upstreamPath,
+              preserveHostHeader: ctx.route.config.preserveHostHeader ?? service?.preserveHostHeader ?? false,
+              connectTimeoutMs: service?.connectTimeoutMs ?? cfg.server.connectTimeoutMs,
+              connectionPool: service?.connectionPool,
+              suppressStatuses: hasRemainingRetries ? RETRYABLE_UPSTREAM_STATUSES : undefined,
+            });
+
+            if ((ctx.upstreamStatusCode ?? 200) >= 500) {
+              circuitBreaker?.recordFailure(instance);
+            } else {
+              circuitBreaker?.recordSuccess(instance);
+              selector.recordLatency?.(instance, performance.now() - startedAt);
+            }
+            return;
+          } catch (err) {
+            if (!(err instanceof ClientAbortedError)) {
+              circuitBreaker?.recordFailure(instance);
+            }
+            if (!hasRemainingRetries || ctx.res.headersSent || ctx.abortController.signal.aborted || !isRetryableError(err)) {
+              throw err;
+            }
+            shouldBackoff = true;
+          } finally {
+            if (!instanceReleased) {
+              instanceReleased = true;
+              selector.releaseInstance?.(instance, ctx);
+            }
+          }
+        } finally {
+          if (admission && serviceLimit !== undefined && !serviceReleased) {
+            serviceReleased = true;
+            admission.releaseService(serviceName);
+          }
+        }
+
+        if (shouldBackoff) {
+          await waitForBackoff(computeBackoffDelayMs(attempt, baseDelayMs, maxDelayMs), ctx.abortController.signal);
         }
       }
     },
   };
 }
+
+const toAbortError = (reason: unknown): Error =>
+  reason instanceof GatewayTimeoutError || reason instanceof ClientAbortedError
+    ? reason
+    : new ClientAbortedError('Request aborted', reason);

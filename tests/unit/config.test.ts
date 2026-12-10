@@ -133,4 +133,43 @@ describe('Configuration & Service Registry', () => {
       })
     ).toThrow(/services\.user-service\.maxConcurrentRequests/);
   });
+
+  it('validates circuitBreaker and retry configs and applies env overrides', () => {
+    const withEnv = validateGatewayConfig(
+      applyEnvOverrides(baseInput, {
+        GATEWAY_CIRCUIT_BREAKER_ENABLED: 'true',
+        GATEWAY_CIRCUIT_BREAKER_FAILURE_THRESHOLD: '4',
+        GATEWAY_CIRCUIT_BREAKER_COOLDOWN_MS: '2500',
+        GATEWAY_CIRCUIT_BREAKER_HALF_OPEN_PROBES: '2',
+        GATEWAY_RETRY_ENABLED: 'true',
+        GATEWAY_RETRY_MAX_RETRIES: '3',
+        GATEWAY_RETRY_BASE_DELAY_MS: '20',
+        GATEWAY_RETRY_MAX_DELAY_MS: '400',
+      })
+    );
+    expect(withEnv.circuitBreaker).toEqual({
+      enabled: true,
+      failureThreshold: 4,
+      cooldownMs: 2500,
+      halfOpenMaxProbes: 2,
+    });
+    expect(withEnv.retry).toEqual({
+      enabled: true,
+      maxRetries: 3,
+      baseDelayMs: 20,
+      maxDelayMs: 400,
+    });
+
+    expect(() =>
+      validateGatewayConfig({ ...baseInput, circuitBreaker: { enabled: true, failureThreshold: 0 } })
+    ).toThrow(/failureThreshold/);
+
+    expect(() =>
+      validateGatewayConfig({ ...baseInput, retry: { enabled: true, maxRetries: -1 } })
+    ).toThrow(/maxRetries/);
+
+    expect(() =>
+      validateGatewayConfig({ ...baseInput, retry: { enabled: true, baseDelayMs: 200, maxDelayMs: 100 } })
+    ).toThrow(/maxDelayMs/);
+  });
 });

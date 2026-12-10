@@ -35,11 +35,27 @@ export interface HealthCheckConfig {
   recoveryThreshold?: number;
 }
 
+export interface CircuitBreakerConfig {
+  enabled: boolean;
+  failureThreshold?: number;
+  cooldownMs?: number;
+  halfOpenMaxProbes?: number;
+}
+
+export interface RetryConfig {
+  enabled: boolean;
+  maxRetries?: number;
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+}
+
 export interface ServiceConfig {
   name: string;
   instances: UpstreamInstanceConfig[];
   loadBalancing?: LoadBalancingStrategy;
   healthCheckPath?: string;
+  circuitBreaker?: CircuitBreakerConfig;
+  retry?: RetryConfig;
   maxConcurrentRequests?: number;
   timeoutMs?: number;
   connectTimeoutMs?: number;
@@ -110,6 +126,8 @@ export interface GatewayConfig {
   loadBalancing?: LoadBalancingStrategy;
   ewmaAlpha?: number;
   healthCheck?: HealthCheckConfig;
+  circuitBreaker?: CircuitBreakerConfig;
+  retry?: RetryConfig;
   server: ServerConfig;
   security?: SecurityConfig;
   rateLimit?: RateLimitConfig;

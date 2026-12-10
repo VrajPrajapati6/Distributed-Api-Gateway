@@ -10,6 +10,18 @@
     "failureThreshold": 3,
     "recoveryThreshold": 2
   },
+  "circuitBreaker": {
+    "enabled": true,
+    "failureThreshold": 5,
+    "cooldownMs": 10000,
+    "halfOpenMaxProbes": 1
+  },
+  "retry": {
+    "enabled": true,
+    "maxRetries": 2,
+    "baseDelayMs": 50,
+    "maxDelayMs": 1000
+  },
   "server": {
     "host": "127.0.0.1",
     "port": 8080,

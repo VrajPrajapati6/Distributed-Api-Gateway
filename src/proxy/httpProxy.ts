@@ -4,6 +4,7 @@ import type { ConnectionPoolConfig } from '../config/types.js';
 import type { RequestContext } from '../core/context.js';
 import { BadGatewayError, ClientAbortedError, GatewayTimeoutError } from '../core/errors.js';
 import type { UpstreamInstance } from '../core/registry.js';
+import { RetryableUpstreamStatusError } from '../traffic/retry.js';
 import { AgentPool } from './agentPool.js';
 import { buildDownstreamHeaders, buildUpstreamHeaders } from './headers.js';
 
@@ -14,6 +15,7 @@ export interface ForwardOptions {
   connectTimeoutMs?: number;
   connectionPool?: ConnectionPoolConfig;
   viaLabel?: string;
+  suppressStatuses?: ReadonlySet<number>;
 }
 
 /** Extension seam for Phase 3 circuit breakers and retry decorators. */
@@ -134,6 +136,11 @@ export class HttpProxyClient implements UpstreamTransport {
           return settle(toAbortError(signal.reason));
         }
 
+        if (opts.suppressStatuses?.has(ctx.upstreamStatusCode)) {
+          res.resume();
+          return settle(new RetryableUpstreamStatusError(ctx.upstreamStatusCode, opts.target.serviceName));
+        }
+
         try {
           ctx.res.writeHead(ctx.upstreamStatusCode, res.statusMessage, buildDownstreamHeaders(res.headers, {
             requestId: ctx.requestId,
@@ -164,7 +171,11 @@ export class HttpProxyClient implements UpstreamTransport {
         res.pipe(ctx.res);
       });
 
-      ctx.req.pipe(proxyReq);
+      if (ctx.req.readableEnded) {
+        proxyReq.end();
+      } else {
+        ctx.req.pipe(proxyReq);
+      }
     });
   }
 }

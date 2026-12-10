@@ -15,13 +15,13 @@ import {
   requestContextMiddleware,
   requestLoggerMiddleware,
   routeResolverMiddleware,
-  serviceAdmissionMiddleware,
   tenantConcurrencyMiddleware,
   timeoutMiddleware,
 } from '../middleware/core.js';
 import { AgentPool } from '../proxy/agentPool.js';
 import { HttpProxyClient, type UpstreamTransport } from '../proxy/httpProxy.js';
 import { AdmissionController } from '../traffic/admissionController.js';
+import { CircuitBreaker } from '../traffic/circuitBreaker.js';
 import { HealthChecker } from '../traffic/healthChecker.js';
 import { LoadBalancer } from '../traffic/loadBalancer.js';
 import { TenantConcurrencyLimiter } from '../traffic/tenantLimiter.js';
@@ -32,6 +32,7 @@ export interface GatewayServerOptions {
   config: GatewayConfig;
   logger?: Logger;
   registry?: StaticServiceRegistry;
+  circuitBreaker?: CircuitBreaker;
   loadBalancer?: LoadBalancer;
   healthChecker?: HealthChecker;
   agentPool?: AgentPool;
@@ -46,6 +47,7 @@ export class GatewayServer {
   private activeConfig: GatewayConfig;
   readonly logger: Logger;
   readonly registry: StaticServiceRegistry;
+  readonly circuitBreaker: CircuitBreaker;
   readonly loadBalancer: LoadBalancer;
   readonly healthChecker: HealthChecker;
   readonly router: Router;
@@ -67,10 +69,14 @@ export class GatewayServer {
     const getConfig = () => this.activeConfig;
 
     this.registry = options.registry ?? new StaticServiceRegistry(this.activeConfig.services);
+    this.circuitBreaker = options.circuitBreaker ?? new CircuitBreaker((serviceName) =>
+      this.registry.getService(serviceName)?.circuitBreaker ?? this.activeConfig.circuitBreaker
+    );
     this.loadBalancer = options.loadBalancer ?? new LoadBalancer(
       this.registry,
       () => this.activeConfig.loadBalancing ?? 'round-robin',
-      () => this.activeConfig.ewmaAlpha ?? 0.3
+      () => this.activeConfig.ewmaAlpha ?? 0.3,
+      this.circuitBreaker
     );
     this.healthChecker = options.healthChecker ?? new HealthChecker(this.registry, () => this.activeConfig.healthCheck, this.logger);
     this.router = new Router(this.activeConfig.routes);
@@ -109,9 +115,7 @@ export class GatewayServer {
       .use(timeoutMiddleware(getConfig, this.loadBalancer));
 
     for (const custom of options.routeStageMiddlewares ?? []) this.pipeline.use(custom);
-    this.pipeline
-      .use(serviceAdmissionMiddleware(this.loadBalancer, this.admissionController))
-      .use(proxyHandlerMiddleware(this.transport, this.loadBalancer, getConfig));
+    this.pipeline.use(proxyHandlerMiddleware(this.transport, this.loadBalancer, getConfig, this.admissionController, this.circuitBreaker));
 
     this.server = http.createServer((req, res) => {
       const task = this.handleRequest(req, res);
@@ -139,6 +143,7 @@ export class GatewayServer {
     const validated = validateGatewayConfig(nextInput);
     this.router.replaceRoutes(validated.routes);
     this.registry.replaceServices(validated.services);
+    this.circuitBreaker.clear();
     this.loadBalancer.reset();
     this.activeConfig = validated;
     this.applyServerTimeouts(validated);
@@ -171,6 +176,7 @@ export class GatewayServer {
     this.shuttingDown = true;
     this.running = false;
     this.healthChecker.stop();
+    this.circuitBreaker.clear();
     this.logger.info('Shutting down API Gateway', { inFlightRequests: this.activeRequests.size });
 
     const closed = new Promise<void>((resolve) => this.server.close(() => resolve()));
