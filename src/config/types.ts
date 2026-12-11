@@ -49,6 +49,26 @@ export interface RetryConfig {
   maxDelayMs?: number;
 }
 
+export type CacheScope = 'public' | 'tenant' | 'identity';
+
+export interface CacheConfig {
+  enabled: boolean;
+  maxEntries?: number;
+  maxTotalBytes?: number;
+  maxEntryBytes?: number;
+  defaultTtlMs?: number;
+}
+
+export interface RouteCacheConfig {
+  enabled: boolean;
+  ttlMs?: number;
+  swrEnabled?: boolean;
+  staleWhileRevalidateMs?: number;
+  scope?: CacheScope;
+  varyHeaders?: string[];
+  maxEntryBytes?: number;
+}
+
 export interface ServiceConfig {
   name: string;
   instances: UpstreamInstanceConfig[];
@@ -118,6 +138,7 @@ export interface RouteConfig {
   preserveHostHeader?: boolean;
   auth?: RouteAuthPolicy;
   rateLimit?: RateLimitConfig;
+  cache?: RouteCacheConfig;
   metadata?: Record<string, unknown>;
 }
 
@@ -128,6 +149,7 @@ export interface GatewayConfig {
   healthCheck?: HealthCheckConfig;
   circuitBreaker?: CircuitBreakerConfig;
   retry?: RetryConfig;
+  cache?: CacheConfig;
   server: ServerConfig;
   security?: SecurityConfig;
   rateLimit?: RateLimitConfig;

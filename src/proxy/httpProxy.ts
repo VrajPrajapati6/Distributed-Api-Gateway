@@ -8,6 +8,12 @@ import { RetryableUpstreamStatusError } from '../traffic/retry.js';
 import { AgentPool } from './agentPool.js';
 import { buildDownstreamHeaders, buildUpstreamHeaders } from './headers.js';
 
+export interface ResponseCaptureSink {
+  maxBytes: number;
+  shouldCapture(statusCode: number, headers: http.IncomingHttpHeaders): boolean;
+  onComplete(captured: { statusCode: number; headers: http.IncomingHttpHeaders; body: Buffer }): void;
+}
+
 export interface ForwardOptions {
   target: UpstreamInstance;
   upstreamPath: string;
@@ -16,6 +22,8 @@ export interface ForwardOptions {
   connectionPool?: ConnectionPoolConfig;
   viaLabel?: string;
   suppressStatuses?: ReadonlySet<number>;
+  capture?: ResponseCaptureSink;
+  skipDownstreamResponse?: boolean;
 }
 
 /** Extension seam for Phase 3 circuit breakers and retry decorators. */
@@ -40,24 +48,33 @@ export class HttpProxyClient implements UpstreamTransport {
       let settled = false;
       let upstreamRes: http.IncomingMessage | undefined;
       let connectTimer: ReturnType<typeof setTimeout> | undefined;
+      let onCaptureComplete: (() => void) | undefined;
+      let onCaptureDiscard: (() => void) | undefined;
 
       const settle = (err?: Error) => {
         if (settled) return;
         settled = true;
+        onCaptureDiscard?.();
         if (connectTimer) clearTimeout(connectTimer);
         signal.removeEventListener('abort', onAbort);
-        ctx.req.off('error', onClientReqError);
-        ctx.res.off('error', onClientResError);
-        ctx.res.off('finish', onResFinish);
-        ctx.res.off('close', onResClose);
-        ctx.req.unpipe(proxyReq);
+        if (!opts.skipDownstreamResponse) {
+          ctx.req.off('error', onClientReqError);
+          ctx.res.off('error', onClientResError);
+          ctx.res.off('finish', onResFinish);
+          ctx.res.off('close', onResClose);
+          ctx.req.unpipe(proxyReq);
+        }
         if (err) reject(err);
         else resolve();
       };
 
-      const onResFinish = () => settle();
+      const onResFinish = () => {
+        onCaptureComplete?.();
+        settle();
+      };
       const onResClose = () => {
         if (!ctx.res.writableFinished) {
+          onCaptureDiscard?.();
           const err = new ClientAbortedError('Client closed connection before response finished');
           proxyReq.destroy(err);
           upstreamRes?.destroy(err);
@@ -101,7 +118,7 @@ export class HttpProxyClient implements UpstreamTransport {
         const err = toAbortError(signal.reason);
         proxyReq.destroy(err);
         upstreamRes?.destroy(err);
-        if (ctx.res.headersSent && !ctx.res.writableEnded) ctx.res.destroy();
+        if (!opts.skipDownstreamResponse && ctx.res.headersSent && !ctx.res.writableEnded) ctx.res.destroy();
         settle(err);
       };
       const onClientReqError = (err: Error) => {
@@ -115,8 +132,10 @@ export class HttpProxyClient implements UpstreamTransport {
       };
 
       signal.addEventListener('abort', onAbort, { once: true });
-      ctx.req.on('error', onClientReqError);
-      ctx.res.on('error', onClientResError);
+      if (!opts.skipDownstreamResponse) {
+        ctx.req.on('error', onClientReqError);
+        ctx.res.on('error', onClientResError);
+      }
 
       proxyReq.on('error', (err: NodeJS.ErrnoException) => {
         if (err instanceof GatewayTimeoutError) return settle(err);
@@ -124,14 +143,14 @@ export class HttpProxyClient implements UpstreamTransport {
         if (err.code === 'ETIMEDOUT' || err.code === 'ESOCKETTIMEDOUT') {
           return settle(new GatewayTimeoutError(`Upstream "${opts.target.serviceName}" socket timed out`, { service: opts.target.serviceName }, err));
         }
-        if (ctx.res.headersSent && !ctx.res.writableEnded) ctx.res.destroy(err);
+        if (!opts.skipDownstreamResponse && ctx.res.headersSent && !ctx.res.writableEnded) ctx.res.destroy(err);
         settle(new BadGatewayError(`Upstream "${opts.target.serviceName}" failed: ${err.message}`, { service: opts.target.serviceName, code: err.code }, err));
       });
 
       proxyReq.on('response', (res) => {
         upstreamRes = res;
         ctx.upstreamStatusCode = res.statusCode ?? 502;
-        if (signal.aborted || ctx.res.destroyed) {
+        if (signal.aborted || (!opts.skipDownstreamResponse && ctx.res.destroyed)) {
           res.destroy();
           return settle(toAbortError(signal.reason));
         }
@@ -141,6 +160,67 @@ export class HttpProxyClient implements UpstreamTransport {
           return settle(new RetryableUpstreamStatusError(ctx.upstreamStatusCode, opts.target.serviceName));
         }
 
+        const capture = opts.capture;
+        const shouldCapture = capture?.shouldCapture(ctx.upstreamStatusCode, res.headers) ?? false;
+        const contentLen = Number(res.headers['content-length']);
+        let chunks: Buffer[] | null = shouldCapture && (!Number.isFinite(contentLen) || contentLen <= capture!.maxBytes)
+          ? []
+          : null;
+        let capturedBytes = 0;
+
+        if (chunks !== null) {
+          res.on('data', (chunk: Buffer | string) => {
+            if (chunks === null) return;
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            capturedBytes += buf.byteLength;
+            if (capturedBytes > capture!.maxBytes) {
+              chunks = null;
+            } else {
+              chunks.push(buf);
+            }
+          });
+        }
+
+        const publishCapturedIfComplete = () => {
+          if (chunks !== null && res.complete && !signal.aborted) {
+            capture!.onComplete({
+              statusCode: ctx.upstreamStatusCode ?? 200,
+              headers: res.headers,
+              body: Buffer.concat(chunks, capturedBytes),
+            });
+          }
+          chunks = null;
+        };
+        onCaptureComplete = publishCapturedIfComplete;
+        onCaptureDiscard = () => { chunks = null; };
+
+        res.on('error', (err) => {
+          chunks = null;
+          if (!opts.skipDownstreamResponse && !ctx.res.writableEnded) ctx.res.destroy(err);
+          settle(new BadGatewayError(`Upstream response stream error from "${opts.target.serviceName}"`, { service: opts.target.serviceName }, err));
+        });
+        res.on('aborted', () => {
+          chunks = null;
+          if (!opts.skipDownstreamResponse && !ctx.res.writableEnded) ctx.res.destroy();
+          settle(new BadGatewayError(`Upstream "${opts.target.serviceName}" aborted response mid-stream`, { service: opts.target.serviceName }));
+        });
+        res.once('close', () => {
+          if (!res.complete) {
+            chunks = null;
+            if (!opts.skipDownstreamResponse && !ctx.res.writableEnded) ctx.res.destroy();
+            settle(new BadGatewayError(`Upstream "${opts.target.serviceName}" closed response prematurely`, { service: opts.target.serviceName }));
+          }
+        });
+
+        if (opts.skipDownstreamResponse) {
+          res.once('end', () => {
+            publishCapturedIfComplete();
+            settle();
+          });
+          if (chunks === null) res.resume();
+          return;
+        }
+
         try {
           ctx.res.writeHead(ctx.upstreamStatusCode, res.statusMessage, buildDownstreamHeaders(res.headers, {
             requestId: ctx.requestId,
@@ -148,30 +228,17 @@ export class HttpProxyClient implements UpstreamTransport {
             viaLabel: opts.viaLabel,
           }));
         } catch (err) {
+          chunks = null;
           res.destroy();
           return settle(new BadGatewayError('Failed to write upstream response headers', { service: opts.target.serviceName }, err));
         }
 
-        res.on('error', (err) => {
-          if (!ctx.res.writableEnded) ctx.res.destroy(err);
-          settle(new BadGatewayError(`Upstream response stream error from "${opts.target.serviceName}"`, { service: opts.target.serviceName }, err));
-        });
-        res.on('aborted', () => {
-          if (!ctx.res.writableEnded) ctx.res.destroy();
-          settle(new BadGatewayError(`Upstream "${opts.target.serviceName}" aborted response mid-stream`, { service: opts.target.serviceName }));
-        });
-        res.once('close', () => {
-          if (!res.complete) {
-            if (!ctx.res.writableEnded) ctx.res.destroy();
-            settle(new BadGatewayError(`Upstream "${opts.target.serviceName}" closed response prematurely`, { service: opts.target.serviceName }));
-          }
-        });
         ctx.res.once('finish', onResFinish);
         ctx.res.once('close', onResClose);
         res.pipe(ctx.res);
       });
 
-      if (ctx.req.readableEnded) {
+      if (opts.skipDownstreamResponse || ctx.req.readableEnded) {
         proxyReq.end();
       } else {
         ctx.req.pipe(proxyReq);

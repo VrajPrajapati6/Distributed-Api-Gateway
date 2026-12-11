@@ -172,4 +172,85 @@ describe('Configuration & Service Registry', () => {
       validateGatewayConfig({ ...baseInput, retry: { enabled: true, baseDelayMs: 200, maxDelayMs: 100 } })
     ).toThrow(/maxDelayMs/);
   });
+
+  it('validates response cache configs and applies GATEWAY_CACHE_* env overrides', () => {
+    const withEnv = validateGatewayConfig(
+      applyEnvOverrides(
+        {
+          ...baseInput,
+          routes: [
+            {
+              id: 'users',
+              pathPrefix: '/api/users',
+              service: 'user-service',
+              cache: {
+                enabled: true,
+                ttlMs: 3000,
+                swrEnabled: true,
+                staleWhileRevalidateMs: 6000,
+                scope: 'public',
+                varyHeaders: ['Accept-Language', 'Accept'],
+              },
+            },
+          ],
+        },
+        {
+          GATEWAY_CACHE_ENABLED: 'true',
+          GATEWAY_CACHE_MAX_ENTRIES: '200',
+          GATEWAY_CACHE_MAX_TOTAL_BYTES: '65536',
+          GATEWAY_CACHE_MAX_ENTRY_BYTES: '4096',
+          GATEWAY_CACHE_DEFAULT_TTL_MS: '5000',
+        }
+      )
+    );
+
+    expect(withEnv.cache).toEqual({
+      enabled: true,
+      maxEntries: 200,
+      maxTotalBytes: 65536,
+      maxEntryBytes: 4096,
+      defaultTtlMs: 5000,
+    });
+    expect(withEnv.routes[0]!.cache?.varyHeaders).toEqual(['accept-language', 'accept']);
+
+    expect(() =>
+      validateGatewayConfig({ ...baseInput, cache: { enabled: true, maxEntries: 0 } })
+    ).toThrow(/maxEntries/);
+    expect(() =>
+      validateGatewayConfig({ ...baseInput, cache: { enabled: true, maxTotalBytes: 100, maxEntryBytes: 200 } })
+    ).toThrow(/maxEntryBytes/);
+    expect(() =>
+      validateGatewayConfig({
+        ...baseInput,
+        routes: [{ id: 'r1', pathPrefix: '/api/users', service: 'user-service', cache: { enabled: true, swrEnabled: true } }],
+      })
+    ).toThrow(/staleWhileRevalidateMs/);
+    expect(() =>
+      validateGatewayConfig({
+        ...baseInput,
+        routes: [
+          {
+            id: 'r1',
+            pathPrefix: '/api/users',
+            service: 'user-service',
+            auth: { required: true },
+            cache: { enabled: true, scope: 'public' },
+          },
+        ],
+      })
+    ).toThrow(/public/);
+    expect(() =>
+      validateGatewayConfig({
+        ...baseInput,
+        routes: [
+          {
+            id: 'r1',
+            pathPrefix: '/api/users',
+            service: 'user-service',
+            cache: { enabled: true, scope: 'public', varyHeaders: ['authorization'] },
+          },
+        ],
+      })
+    ).toThrow(/varyHeaders/);
+  });
 });

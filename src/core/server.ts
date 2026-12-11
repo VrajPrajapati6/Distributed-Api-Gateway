@@ -14,6 +14,7 @@ import {
   rateLimitMiddleware,
   requestContextMiddleware,
   requestLoggerMiddleware,
+  responseCacheMiddleware,
   routeResolverMiddleware,
   tenantConcurrencyMiddleware,
   timeoutMiddleware,
@@ -24,6 +25,8 @@ import { AdmissionController } from '../traffic/admissionController.js';
 import { CircuitBreaker } from '../traffic/circuitBreaker.js';
 import { HealthChecker } from '../traffic/healthChecker.js';
 import { LoadBalancer } from '../traffic/loadBalancer.js';
+import { ResponseCache } from '../traffic/responseCache.js';
+import { SingleFlightCoordinator } from '../traffic/singleFlight.js';
 import { TenantConcurrencyLimiter } from '../traffic/tenantLimiter.js';
 import { TokenBucketLimiter } from '../traffic/tokenBucket.js';
 import { StructuredLogger, type Logger } from '../utils/logger.js';
@@ -40,6 +43,8 @@ export interface GatewayServerOptions {
   rateLimiter?: TokenBucketLimiter;
   tenantLimiter?: TenantConcurrencyLimiter;
   admissionController?: AdmissionController;
+  responseCache?: ResponseCache;
+  singleFlight?: SingleFlightCoordinator;
   routeStageMiddlewares?: MiddlewareInput[];
 }
 
@@ -56,6 +61,8 @@ export class GatewayServer {
   readonly rateLimiter: TokenBucketLimiter;
   readonly tenantLimiter: TenantConcurrencyLimiter;
   readonly admissionController: AdmissionController;
+  readonly responseCache: ResponseCache;
+  readonly singleFlight: SingleFlightCoordinator;
   readonly pipeline: PipelineEngine;
 
   private readonly server: http.Server;
@@ -85,6 +92,8 @@ export class GatewayServer {
     this.rateLimiter = options.rateLimiter ?? new TokenBucketLimiter();
     this.tenantLimiter = options.tenantLimiter ?? new TenantConcurrencyLimiter();
     this.admissionController = options.admissionController ?? new AdmissionController();
+    this.responseCache = options.responseCache ?? new ResponseCache(() => this.activeConfig.cache);
+    this.singleFlight = options.singleFlight ?? new SingleFlightCoordinator();
 
     this.pipeline = new PipelineEngine()
       .use(requestContextMiddleware())
@@ -112,6 +121,15 @@ export class GatewayServer {
       .use(authMiddleware(getConfig))
       .use(rateLimitMiddleware(getConfig, this.rateLimiter))
       .use(tenantConcurrencyMiddleware(getConfig, this.tenantLimiter))
+      .use(responseCacheMiddleware({
+        cache: this.responseCache,
+        singleFlight: this.singleFlight,
+        transport: this.transport,
+        selector: this.loadBalancer,
+        getConfig,
+        admission: this.admissionController,
+        circuitBreaker: this.circuitBreaker,
+      }))
       .use(timeoutMiddleware(getConfig, this.loadBalancer));
 
     for (const custom of options.routeStageMiddlewares ?? []) this.pipeline.use(custom);
@@ -144,6 +162,7 @@ export class GatewayServer {
     this.router.replaceRoutes(validated.routes);
     this.registry.replaceServices(validated.services);
     this.circuitBreaker.clear();
+    this.responseCache.clear();
     this.loadBalancer.reset();
     this.activeConfig = validated;
     this.applyServerTimeouts(validated);
@@ -180,6 +199,8 @@ export class GatewayServer {
     this.logger.info('Shutting down API Gateway', { inFlightRequests: this.activeRequests.size });
 
     const closed = new Promise<void>((resolve) => this.server.close(() => resolve()));
+    await this.singleFlight.shutdown(this.activeConfig.server.shutdownTimeoutMs);
+    this.responseCache.clear();
     if (this.activeRequests.size > 0) {
       await Promise.race([
         Promise.allSettled(Array.from(this.activeRequests)),

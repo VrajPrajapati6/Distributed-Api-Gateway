@@ -1,4 +1,4 @@
-# API Infrastructure — Gateway Core & Intelligent Traffic Management (Sections 1 & 2)
+# API Infrastructure — Gateway Core, Traffic Management & Reliability Engine (Sections 1–3)
 
 A centralized, modular **API Gateway and HTTP/1.1 Reverse Proxy** built from first principles using **Node.js (`node:http`, `node:https`, `node:crypto`)** and **strict TypeScript** with **zero runtime third-party dependencies**.
 
@@ -22,9 +22,8 @@ Part 1 establishes the **Gateway Core Engine** across seven foundational enginee
 7. **Concurrency, Timeouts & Resource Management** — Non-blocking asynchronous I/O, backpressure via `stream.pipe`, `AbortController` disconnect/timeout propagation, connection timeouts (`connectTimeoutMs`), isolated per-request error boundaries, and graceful connection draining on shutdown.
 
 ### Scope & Limitations (Intentional Boundaries)
-Section 1 (Gateway Core Engine), Section 2 (Intelligent Traffic Management, Parts 1–5), and Section 3 Parts 1–2 (Circuit Breaker and Retry Mechanism) are complete. Later-phase features remain deferred:
+Section 1 (Gateway Core Engine), Section 2 (Intelligent Traffic Management, Parts 1–5), and Section 3 (Performance & Reliability Engine: Circuit Breaker, Retry Mechanism, Response Caching, and Stampede Protection) are complete. Later-phase features remain deferred:
 - No Sliding Window / Fixed Window / Leaky Bucket / GCRA rate limiters, Weighted/P2C/Consistent-Hashing load balancers, or Deficit Round Robin / WFQ scheduling.
-- No In-Memory LRU Cache or Single-Flight cache stampede protection (Section 3, Parts 3–4).
 - No Redis, PostgreSQL, or multi-gateway distributed coordination (Section 4).
 - No Prometheus/Grafana/OpenTelemetry exporters or Docker deployment (Section 5).
 
@@ -48,25 +47,27 @@ flowchart TD
         MW7["7. authMiddleware (JWT / API Key / RBAC)"]
         MW8["8. rateLimitMiddleware (Token Bucket)"]
         MW9["9. tenantConcurrencyMiddleware (429)"]
-        MW10["10. timeoutMiddleware (AbortController)"]
-        MW11["11. [Optional routeStageMiddlewares]"]
-        MW12["12. proxyHandlerMiddleware (Retry + Service Admission + CB + LB + EWMA)"]
-        MW1 --> MW2 --> MW3 --> MW4 --> MW5 --> MW6 --> MW7 --> MW8 --> MW9 --> MW10 --> MW11 --> MW12
+        MW10["10. responseCacheMiddleware (LRU + Single-Flight + SWR)"]
+        MW11["11. timeoutMiddleware (AbortController)"]
+        MW12["12. [Optional routeStageMiddlewares]"]
+        MW13["13. proxyHandlerMiddleware (Service Admission + Retry + CB + LB + EWMA)"]
+        MW1 --> MW2 --> MW3 --> MW4 --> MW5 --> MW6 --> MW7 --> MW8 --> MW9 --> MW10 --> MW11 --> MW12 --> MW13
     end
 
     MW5 --> Admission["AdmissionController (src/traffic/admissionController.ts)"]
-    MW12 --> Admission
+    MW13 --> Admission
     MW6 --> Router["Router (Exact / :param / Prefix / Wildcard)"]
     MW7 --> Auth["Security Module (verifyJwt / verifyApiKey / tenantId / RBAC)"]
     MW8 --> Limiter["TokenBucketLimiter (src/traffic/tokenBucket.ts)"]
     MW9 --> TenantLimiter["TenantConcurrencyLimiter (src/traffic/tenantLimiter.ts)"]
-    MW12 --> LoadBalancer["LoadBalancer (RR / Least Connections + EWMA)"]
-    MW12 --> CircuitBreaker["CircuitBreaker (CLOSED / OPEN / HALF_OPEN)"]
-    MW12 --> Retry["Retry Policy (Backoff + Jitter)"]
+    MW10 --> Cache["ResponseCache + SingleFlightCoordinator"]
+    MW13 --> LoadBalancer["LoadBalancer (RR / Least Connections + EWMA)"]
+    MW13 --> CircuitBreaker["CircuitBreaker (CLOSED / OPEN / HALF_OPEN)"]
+    MW13 --> Retry["Retry Policy (Backoff + Jitter)"]
     LoadBalancer --> CircuitBreaker
     LoadBalancer --> Registry["StaticServiceRegistry (Health & Instances)"]
     HealthChecker["HealthChecker (Active HTTP /health)"] -.-> Registry
-    MW12 --> Transport["HttpProxyClient (UpstreamTransport)"]
+    MW13 --> Transport["HttpProxyClient (UpstreamTransport)"]
     Transport --> Pool["AgentPool (Keep-Alive HTTP/HTTPS Pools)"]
 
     Pool --> S1["User Service (:4001)"]
@@ -77,11 +78,11 @@ flowchart TD
 ```
 
 ### Component Relationships
-- **`GatewayServer`** owns the `node:http` server, `PipelineEngine`, `Router`, `StaticServiceRegistry`, `LoadBalancer`, `HealthChecker`, `TokenBucketLimiter`, `TenantConcurrencyLimiter`, `AdmissionController`, `AgentPool`, and `HttpProxyClient`. It coordinates startup, request dispatch, runtime `reloadConfig()`, and graceful shutdown.
+- **`GatewayServer`** owns the `node:http` server, `PipelineEngine`, `Router`, `StaticServiceRegistry`, `CircuitBreaker`, `LoadBalancer`, `HealthChecker`, `TokenBucketLimiter`, `TenantConcurrencyLimiter`, `AdmissionController`, `ResponseCache`, `SingleFlightCoordinator`, `AgentPool`, and `HttpProxyClient`. It coordinates startup, request dispatch, runtime `reloadConfig()`, and graceful shutdown.
 - **`PipelineEngine`** executes middlewares as an onion stack around `proxyHandlerMiddleware`.
 - **`Router` & `StaticServiceRegistry`** match incoming routes (`ctx.route`, `ctx.upstreamPath`, `params`) and maintain service definitions, instance health, and active connection / EWMA state.
-- **`src/security/auth.ts`** verifies JWTs and API keys, extracts verified `tenantId`, and enforces RBAC before rate-limiting, tenant, service, or backend capacity is consumed.
-- **`src/traffic/*`** houses the five Section 2 traffic engines (`TokenBucketLimiter`, `LoadBalancer`, `HealthChecker`, `TenantConcurrencyLimiter`, `AdmissionController`).
+- **`src/security/auth.ts`** verifies JWTs and API keys, extracts verified `tenantId`, and enforces RBAC before rate-limiting, tenant, cache, service, or backend capacity is consumed.
+- **`src/traffic/*`** houses the Section 2 & Section 3 traffic and reliability engines (`TokenBucketLimiter`, `LoadBalancer`, `HealthChecker`, `TenantConcurrencyLimiter`, `AdmissionController`, `CircuitBreaker`, `retry.ts`, `ResponseCache`, `SingleFlightCoordinator`).
 - **`HttpProxyClient` + `AgentPool`** handle streaming HTTP forwarding, header sanitization, connect/request timeouts, and socket reuse.
 
 ---
@@ -126,14 +127,19 @@ sequenceDiagram
                     P-->>C: 429 Too Many Requests + RateLimit-* + Retry-After
                 else Token consumed
                     P->>P: 9. tenantConcurrency: check & acquire tenant slot
-                    P->>T: 10. timeout: arm deadline timer on ctx.abortController
-                    P->>P: 11. [Optional routeStageMiddlewares]
-                    P->>HP: 12. proxyHandler: retry loop -> serviceAdmission -> selectInstance(CB) -> forward
-                    HP->>B: Reuse pooled keep-alive socket + stream req body
-                    B-->>HP: Upstream status, headers, response stream (or retryable 502/503/504/error)
-                    HP-->>HP: Update CircuitBreaker + EWMA; release attempt service/LB slots before backoff
-                    HP-->>C: writeHead + stream proxyRes directly to res
-                    HP-->>P: finally: release tenant slot, gateway slot
+                    P->>P: 10. responseCache: check LRU cache / Single-Flight / SWR
+                    alt Fresh or Stale Cache Hit
+                        P-->>C: 200 cached response (X-Cache: HIT/STALE); SWR triggers async refresh if stale
+                    else Cache Miss (Leader proceeds; Followers wait cleanly)
+                        P->>T: 11. timeout: arm remaining deadline timer on ctx.abortController
+                        P->>P: 12. [Optional routeStageMiddlewares]
+                        P->>HP: 13. proxyHandler: per-attempt serviceAdmission -> selectInstance(CB) -> forward
+                        HP->>B: Reuse pooled keep-alive socket + stream req body
+                        B-->>HP: Upstream status, headers, response stream (or retryable 502/503/504/error)
+                        HP-->>HP: Capture eligible 200 body if within maxEntryBytes; update CB + EWMA; release attempt slots
+                        HP-->>C: writeHead + stream proxyRes directly to res
+                        HP-->>P: finally: release single-flight lock, tenant slot, gateway slot
+                    end
                     P-->>P: 2. requestLogger finally: emit structured JSON log
                 end
             end
@@ -146,8 +152,9 @@ sequenceDiagram
 2. **`requestLogger` wraps `errorHandler`** (outermost `try/finally` around `errorHandler`'s `try/catch`) so `401`, `403`, `404`, `405`, `429`, `502`, `503`, and `504` responses log their true final status code.
 3. **`gatewayAdmission` runs after `gatewayHealth`** so `/_gateway/health` probes remain responsive even when API traffic hits `server.maxConcurrentRequests`, while unauthenticated floods are still bounded at the gateway perimeter before deeper work.
 4. **`routeResolver` runs before `auth` without touching backends** because route policies (`route.config.auth`) live on the matched route; it populates `ctx.route` and `ctx.upstreamPath` without selecting an instance or incrementing `activeConnections`.
-5. **`auth` runs before `rateLimit`, `tenantConcurrency`, and `proxyHandler`**, ensuring unauthenticated (`401`) or unauthorized (`403`) requests never consume tenant buckets, tenant concurrency, service admission slots, Round Robin cursors, or backend `activeConnections`. (Running `rateLimit` post-auth lets `apiKey` and `tenant` strategies use verified identities without double-counting requests.)
-6. **Per-attempt `serviceAdmission`, `CircuitBreaker`, `LoadBalancer`, and `Retry` run inside `proxyHandlerMiddleware`** (stage 12, after `routeStageMiddlewares`), so rejected pre-proxy requests never occupy service capacity, failed retry attempts release service/LB slots before sleeping in backoff, and `CircuitBreaker` / `activeConnections` stay accurate per upstream attempt.
+5. **`auth` runs before `rateLimit`, `tenantConcurrency`, `responseCache`, and `proxyHandler`**, ensuring unauthenticated (`401`) or unauthorized (`403`) requests never read/populate cached data or consume tenant buckets, tenant concurrency, service admission slots, Round Robin cursors, or backend `activeConnections`.
+6. **`responseCache` runs after `rateLimit` and `tenantConcurrency`, and before `serviceAdmission`/`proxyHandler`**, so cache hits still respect gateway perimeter caps, auth, rate limits, and tenant concurrency while avoiding backend/service capacity consumption and upstream latency/circuit-breaker distortion.
+7. **Per-attempt `serviceAdmission`, `CircuitBreaker`, `LoadBalancer`, and `Retry` run inside `proxyHandlerMiddleware`** (stage 13, after `timeout` and `routeStageMiddlewares`), so cache hits, waiting single-flight followers, and rejected pre-proxy requests never occupy service capacity, and failed retry attempts release service/LB slots before sleeping in backoff.
 
 ---
 
@@ -430,6 +437,85 @@ Example configuration (`circuitBreaker` and `retry` can be set globally or per s
 
 ---
 
+## Response Caching and Cache Stampede Protection
+
+### A. What Caching Is Implemented?
+- **In-Memory Gateway HTTP Cache:** Implemented manually in [`src/traffic/responseCache.ts`](file:///d:/API-Infra/src/traffic/responseCache.ts) and [`src/traffic/singleFlight.ts`](file:///d:/API-Infra/src/traffic/singleFlight.ts) with zero external packages, Redis, or databases.
+- **LRU + Monotonic TTL + Byte Bounds:** Combines a JavaScript `Map<string, CacheNode>` with a custom doubly linked list for $O(1)$ eviction and access-order promotion, plus monotonic `performance.now()` deadlines for fresh TTL and stale windows.
+- **Why Process-Local In-Memory Fits Now:** The Section 1–3 gateway runs as a single Node.js process with an in-memory registry, rate limiter, tenant limiter, and circuit breaker; keeping hot read responses in process avoids serialization/network hops before distributed Redis coordination in Section 4. Entries remain process-local and are cleared on process restart or `reloadConfig()`.
+
+### B. Exact Request Lifecycle and Placement
+Actual `GatewayServer` pipeline order:
+1. `requestContextMiddleware`
+2. `requestLoggerMiddleware`
+3. `errorHandlerMiddleware`
+4. `gatewayHealth` (`/_gateway/health`)
+5. `gatewayAdmissionMiddleware`
+6. `routeResolverMiddleware`
+7. `authMiddleware`
+8. `rateLimitMiddleware`
+9. `tenantConcurrencyMiddleware`
+10. **`responseCacheMiddleware`**
+11. `timeoutMiddleware`
+12. `[Optional routeStageMiddlewares]`
+13. `proxyHandlerMiddleware` (acquires per-attempt `serviceAdmission`, selects `LoadBalancer` + `CircuitBreaker`, runs `HttpProxyClient` + `Retry`)
+
+- **Why Stage 10:** Placing caching after auth, rate limiting, and tenant concurrency ensures cache hits still respect gateway admission (`503`), authentication/RBAC (`401`/`403`), rate limits (`429`), tenant concurrency (`429`), and verified tenant/identity cache isolation. Placing it before `serviceAdmission` and `proxyHandlerMiddleware` prevents cache hits and waiting single-flight followers from consuming service capacity, advancing Round Robin cursors, incrementing `activeConnections`, skewing EWMA latency, tripping circuit breakers, or triggering retries.
+
+### C. Exactly What Is Cached?
+- **HTTP Methods & Request Rules:** Explicit route opt-in (`route.cache.enabled === true` with global `cache.enabled !== false`) for **bodyless `GET` requests only** (no `Transfer-Encoding` and no non-zero `Content-Length`). Requests with `Cache-Control: no-cache` / `no-store` or `Pragma: no-cache` bypass caching.
+- **Response Rules:** **HTTP `200` only** when upstream streams to completion (`res.complete`) within `maxEntryBytes` without `Set-Cookie`, `Cache-Control: no-store`/`no-cache`/`private`, `Vary: *`, or any `Vary` header outside the route's configured `varyHeaders`. `3xx`/`4xx`/`5xx`, partial/aborted streams, and oversized responses are never cached (oversized streams continue normally without buffering beyond `maxEntryBytes`).
+- **Stored Payload & Headers:** Stores status code `200`, body as a `Buffer`, monotonic `createdAtMs`/`freshUntilMs`/`staleUntilMs`/`byteSize`, and filtered end-to-end headers (stripping hop-by-hop headers and per-request headers `x-request-id`, `x-trace-id`, `via`, `x-cache`, `date`, `age`, `content-length`). Hits set the current request's `X-Request-Id`/`X-Trace-Id`, `Content-Length`, and `X-Cache: HIT` (or `STALE`).
+- **Cache Key & Isolation Scope:** Collision-free JSON tuple of `[method, service, routeId, normalizedUpstreamPathAndSortedQuery, verifiedScopeDescriptor, varyHeaderPairs]`:
+  - `public`: allowed only when `!route.auth?.required && !ctx.identity`.
+  - `tenant`: requires verified `ctx.identity.tenantId` (never reads client `X-Tenant-Id`).
+  - `identity`: requires verified `ctx.identity.subject` and includes `tenantId`, sorted `roles`, and sorted `scopes`.
+  - Requests lacking the required scope or raw credentials are never hashed and bypass caching safely.
+
+### D. Where Caching Is Applied in Repository Config
+In [`config/routes.json`](file:///d:/API-Infra/config/routes.json):
+- **Enabled Route:** `inventory-api` (`pathPrefix: "/api/inventory"`, `service: "inventory-service"`, `stripPrefix: "/api"`).
+  - **What it caches:** `GET /api/inventory/:sku` (e.g. `GET /api/inventory/sku-1` returns `{ service: "inventory-service", sku, quantity }`), a read-only product inventory lookup suitable for short-TTL caching and stale-while-revalidate serving. `POST /api/inventory/reserve` bypasses caching automatically because only `GET` is eligible.
+  - **Settings:** `scope: "public"`, `ttlMs: 5000` (5s fresh), `swrEnabled: true`, `staleWhileRevalidateMs: 10000` (10s stale window), default `varyHeaders: []`; key varies by normalized upstream path and sorted query string (`method`, `service`, `routeId`, `normalizedPath`).
+- **Uncached Routes:** `users-api`, `orders-api`, `payments-api`, and `notifications-api` remain uncached by default because they handle user mutations, private authenticated order data, payment charges, and notification queues.
+
+### E. Cache Hit, Miss, Stale & Single-Flight Lifecycle
+1. **First request (Miss):** Looks up key (`miss`) -> becomes **Single-Flight Leader**, sets `X-Cache: MISS`, attaches bounded `ResponseCaptureSink`, proceeds through `timeoutMiddleware` -> `proxyHandlerMiddleware`, streams response chunks to client as they arrive, and inserts into `ResponseCache` only when the stream completes normally.
+2. **Subsequent request (Fresh Hit):** Finds `now < freshUntilMs` -> writes cached `200` + `X-Cache: HIT` directly and short-circuits before `timeoutMiddleware`/`proxyHandlerMiddleware`.
+3. **Expired inside Stale Window (`freshUntilMs <= now < staleUntilMs`):** Immediately writes `X-Cache: STALE` and schedules at most one internal background refresh via `executeUpstreamAttempts(..., { skipDownstreamResponse: true })` (snapshot headers/identity/route + fresh `AbortController` linked to shutdown signal; obeys service admission, LB, CB, retry, and timeout without charging any client quota or reusing client sockets).
+4. **Refresh Complete vs Failed:** Successful refresh atomically replaces the cache entry; a failed refresh leaves the still-valid stale entry untouched without extending `staleUntilMs` and removes the refresh marker.
+5. **Fully Expired (`now >= staleUntilMs`):** Reclaimed immediately on lookup (`removeNode`), treated as a normal miss.
+6. **Concurrent Misses (Single-Flight):** Only the leader hits upstream; followers await the shared flight promise in stage 10 (respecting each follower's own disconnect abort and remaining request deadline without cancelling the leader), recheck the cache upon completion, and promote one sequential leader at a time if the previous flight failed or produced an uncacheable response.
+
+### F. Algorithms and Complexity
+| Component | Structure & Algorithm | Time Complexity | Bounds / Guarantees |
+|---|---|---|---|
+| **ResponseCache** | `Map<key, CacheNode>` + doubly linked list | $O(1)$ lookup, insert, move-to-front, LRU eviction, TTL check | Bounded by `maxEntries`, `maxTotalBytes`, `maxEntryBytes` |
+| **SingleFlightCoordinator** | `Map<key, InFlightEntry>` + `refreshes` Map | $O(1)$ flight lookup/join/cleanup | 1 upstream fetch & 1 SWR refresh per key; no unhandled rejections |
+| **Streaming Tee** | Bounded chunk accumulator in `HttpProxyClient` | $O(1)$ per chunk | Drops buffer immediately if `capturedBytes > maxEntryBytes` |
+
+### G. Configuration Options
+Global defaults (`cache`) in `GatewayConfig` and env overrides:
+- `cache.enabled` (`GATEWAY_CACHE_ENABLED`, boolean; required to toggle global cache)
+- `cache.maxEntries` (`GATEWAY_CACHE_MAX_ENTRIES`, default `500`, `1..100000`)
+- `cache.maxTotalBytes` (`GATEWAY_CACHE_MAX_TOTAL_BYTES`, default `10485760` / 10 MiB, `1..536870912`)
+- `cache.maxEntryBytes` (`GATEWAY_CACHE_MAX_ENTRY_BYTES`, default `262144` / 256 KiB, `1..maxTotalBytes`)
+- `cache.defaultTtlMs` (`GATEWAY_CACHE_DEFAULT_TTL_MS`, default `10000` / `5000` in `routes.json`, `>0..86400000`)
+
+Per-route (`routes[].cache`):
+- `enabled` (boolean), `ttlMs` (`>0..86400000`), `swrEnabled` (boolean, default `false`), `staleWhileRevalidateMs` (required positive `<=86400000` when `swrEnabled: true`), `scope` (`"public" | "tenant" | "identity"`, `"public"` forbidden when `auth.required: true`), `varyHeaders` (optional lowercase header names, excludes credential headers & `*`), `maxEntryBytes` (optional positive cap `<= maxTotalBytes`).
+
+### H. Limitations and Engineering Trade-offs
+- **Process-Local Only:** No Redis or cross-process synchronization in Section 3 (each gateway worker keeps independent entries; cleared on restart and `reloadConfig()`).
+- **Scoped Semantics:** Intentionally covers only bodyless `GET` `200` responses; does not implement full RFC 9111 `ETag` conditional revalidation, `304`, compression negotiation, or pattern-based invalidation tags.
+- **No Unbounded Buffering:** Large responses exceeding `maxEntryBytes` stream normally to clients without entering cache memory.
+- **Shutdown Safety:** `GatewayServer.stop()` aborts active SWR background refreshes (`singleFlight.shutdown`) and clears the cache before closing pooled connections.
+
+### I. Testing Summary
+Verified in [`tests/unit/responseCache.test.ts`](file:///d:/API-Infra/tests/unit/responseCache.test.ts), [`tests/unit/singleFlight.test.ts`](file:///d:/API-Infra/tests/unit/singleFlight.test.ts), [`tests/unit/config.test.ts`](file:///d:/API-Infra/tests/unit/config.test.ts), and [`tests/integration/responseCache.test.ts`](file:///d:/API-Infra/tests/integration/responseCache.test.ts) (see Section J for full verified suite counts: **14 unit test files / 53 tests** and **12 integration test files / 39 real-HTTP tests**).
+
+---
+
 ## F. CS Fundamentals and System Design Mapping
 
 | Concept | Where It Is Used | Why It Is Used |
@@ -494,7 +580,9 @@ API-Infra/
 │   │   ├── circuitBreaker.ts             # Per-instance CLOSED/OPEN/HALF_OPEN circuit breaker
 │   │   ├── healthChecker.ts              # Active HTTP /health probing + failure/recovery thresholds
 │   │   ├── loadBalancer.ts             # Round Robin, Least Connections, EWMA & CB integration
+│   │   ├── responseCache.ts            # O(1) Map + doubly linked list LRU/TTL response cache & keys
 │   │   ├── retry.ts                      # Replayability checks, retryable errors & jittered backoff
+│   │   ├── singleFlight.ts             # Miss deduplication & bounded background SWR coordination
 │   │   ├── tenantLimiter.ts            # Per-tenant in-flight concurrency tracking
 │   │   └── tokenBucket.ts              # TokenBucketLimiter (ip / apiKey / route / tenant)
 │   ├── utils/
@@ -510,8 +598,10 @@ API-Infra/
     │   ├── healthChecker.test.ts       # Failure/recovery thresholds, timeouts, non-overlapping probes
     │   ├── loadBalancer.test.ts        # Round Robin, Least Connections, EWMA tie-breaking, active counts
     │   ├── pipeline.test.ts            # Onion ordering, short-circuit, error propagation, double-next
+    │   ├── responseCache.test.ts       # LRU/TTL eviction, byte bounds, eligibility, tenant/identity keys
     │   ├── retry.test.ts               # Replayability, retryable errors, backoff jitter & abort cancellation
     │   ├── router.test.ts              # Priority ranking, params, wildcards, 405, dynamic routes
+    │   ├── singleFlight.test.ts        # Leader/follower coordination, abort/timeout, SWR refresh & shutdown
     │   ├── tenantLimiter.test.ts       # Per-tenant concurrency limits and safe non-negative release
     │   └── tokenBucket.test.ts         # Token refill, capacity cap, Retry-After, eviction, tenant keys
     └── integration/
@@ -523,6 +613,7 @@ API-Infra/
         ├── loadBalancer.test.ts        # Multi-instance RR/LC routing, 503 failover, failure count cleanup
         ├── multiTenant.test.ts         # Verified tenantId, tenant rate/concurrency limits, cleanup
         ├── rateLimit.test.ts           # Live 429 enforcement, RateLimit-*/Retry-After, backend bypass check
+        ├── responseCache.test.ts       # Live cache hits/misses, isolation, streaming capture, single-flight & SWR
         ├── security.test.ts            # Live 401/403/200 JWT & API key, param route, runtime reloadConfig
         ├── streaming.test.ts           # Chunked response, 1 MB streaming body, client abort propagation
         ├── failures.test.ts            # 404, 405, upstream 500, 504 timeout, 502 dead backend isolation
@@ -575,6 +666,11 @@ npm run build
 | `GATEWAY_RETRY_MAX_RETRIES` | Max retry attempts after initial attempt | `2` (in `routes.json`) |
 | `GATEWAY_RETRY_BASE_DELAY_MS` | Base exponential backoff delay (ms) | `50` (in `routes.json`) |
 | `GATEWAY_RETRY_MAX_DELAY_MS` | Maximum capped backoff delay (ms) | `1000` (in `routes.json`) |
+| `GATEWAY_CACHE_ENABLED` | Enable global response caching | `true` (in `routes.json`) |
+| `GATEWAY_CACHE_MAX_ENTRIES` | Maximum cached response entries (LRU cap) | `500` |
+| `GATEWAY_CACHE_MAX_TOTAL_BYTES` | Maximum total cached body bytes | `10485760` (10 MiB) |
+| `GATEWAY_CACHE_MAX_ENTRY_BYTES` | Maximum single response body bytes to cache | `262144` (256 KiB) |
+| `GATEWAY_CACHE_DEFAULT_TTL_MS` | Default response TTL in milliseconds | `10000` (`5000` in `routes.json`) |
 
 ### Running Locally (Two Terminals)
 1. Start the five lightweight backend services (`:4001`–`:4005`):
@@ -635,7 +731,9 @@ npx vitest run tests/integration  # Run real-HTTP integration tests only
 ```
 
 ### Verified Scenarios
-- **Unit Tests (12 files, 46 tests):**
+- **Unit Tests (14 files, 53 tests):**
+  - `responseCache.test.ts`: Map + doubly linked list LRU access promotion & eviction, `maxEntries`, `maxTotalBytes`, `maxEntryBytes`, replacement byte accounting, TTL & SWR expiry, eligibility & tenant/identity/vary isolation.
+  - `singleFlight.test.ts`: Single-flight leader/follower coordination, isolated follower abort & timeout deadlines, SWR background refresh deduplication, shutdown cancellation.
   - `circuitBreaker.test.ts`: `CLOSED`/`OPEN`/`HALF_OPEN` transitions, `halfOpenMaxProbes` concurrency limit, `4xx` exclusion, `LoadBalancer` integration, and `clear()`.
   - `retry.test.ts`: Bodyless allowlist replayability, retryable vs non-retryable error filtering, exponential backoff + full jitter bounds, and `AbortSignal` wakeup.
   - `admissionController.test.ts`: Gateway & per-service capacity limits, `503` rejection, zero double-release and non-negative clamping.
@@ -645,10 +743,11 @@ npx vitest run tests/integration  # Run real-HTTP integration tests only
   - `tokenBucket.test.ts`: Token consumption, empty rejection, monotonic refill, capacity cap, `Retry-After` math, idle/LRU eviction, safe key derivation (`ip`, `apiKey`, `route`, `tenant`).
   - `router.test.ts`: Exact > `:param` > prefix > `*` wildcard specificity, boundary safety, `405` allowed methods, runtime registration/unregistration, path rewriting.
   - `auth.test.ts`: HS256 JWT validation, `exp`/`iss`/`aud`, tampered signatures, SHA-256 API key validation + expiration, `tenantId` validation, `401` vs `403` RBAC separation.
-  - `config.test.ts`: `GATEWAY_*` env overrides, validation (`rateLimit`, `loadBalancing`, `ewmaAlpha`, `healthCheck`, `tenants`, `circuitBreaker`, `retry`), instance health toggle, deregistration.
+  - `config.test.ts`: `GATEWAY_*` env overrides, validation (`rateLimit`, `loadBalancing`, `ewmaAlpha`, `healthCheck`, `tenants`, `circuitBreaker`, `retry`, `cache`), instance health toggle, deregistration.
   - `headers.test.ts`: Standard + `Connection`-nominated hop-by-hop stripping, spoofed `X-Auth-*`/`X-Tenant-Id` removal, `Host` preservation, `X-Forwarded-*`, `Via`, correlation IDs.
   - `pipeline.test.ts`: Onion execution order, short-circuiting with outer unwinding, error propagation, double-`next()` guard.
-- **Integration Tests (11 files, 36 real-socket HTTP tests):**
+- **Integration Tests (12 files, 39 real-socket HTTP tests):**
+  - `responseCache.test.ts`: Cache hit bypass of service admission/LB/EWMA/CB while honoring rate limits, tenant isolation & `Vary`, bypass on `private`/`Set-Cookie`/oversized/premature drop, chunked stream capture, concurrent single-flight + follower disconnect, SWR refresh, failed-refresh stale deadline, and `stop()` cleanup.
   - `circuitBreakerAndRetry.test.ts`: Live `5xx` circuit trip, sibling instance isolation, independence from `HealthChecker`, `HALF_OPEN` probe recovery, retry failover on `503` without extra tenant tokens, non-retry on `POST`/`4xx`, deadline expiry, client disconnect abort, and zero counter leaks.
   - `admissionControl.test.ts`: Live gateway & per-service `503` caps, `/_gateway/health` bypass, independent service isolation, Round Robin cursor integrity on `503`, `serviceAdmission` acquired after `routeStageMiddlewares` and held through streamed bodies, cleanup across `502`/`504`/disconnect.
   - `healthAndLatency.test.ts`: Active HTTP `/health` failover, automatic recovery, probe timeouts, clean probe stop on `GatewayServer.stop()`, live EWMA latency tracking and Least Connections fast-instance preference.
@@ -663,9 +762,9 @@ npx vitest run tests/integration  # Run real-HTTP integration tests only
 
 ### Known Limitations
 - JWT verification supports `HS256` symmetric secrets; asymmetric `RS256`/JWKS support is not included yet.
-- Rate limits, tenant concurrency counts, admission counters, circuit-breaker state, and health-check states are in-memory per gateway process (distributed Redis state belongs to Section 4).
+- Rate limits, tenant concurrency counts, admission counters, circuit-breaker state, cached responses, and health-check states are in-memory per gateway process (distributed Redis state belongs to Section 4).
 - Retries intentionally cover only bodyless `GET`/`HEAD`/`OPTIONS`/`PUT`/`DELETE` requests (`POST`/`PATCH` and requests with bodies are never buffered or retried) and provide bounded at-least-once recovery rather than exactly-once semantics.
-- In-memory response caching and cache stampede protection (Section 3, Parts 3–4) are deferred to the next milestone.
+- Response caching covers eligible completed `200` `GET` responses up to `maxEntryBytes` without RFC conditional `304`/`ETag` revalidation or distributed invalidation.
 - Route configuration is loaded from JSON/env and reloaded in memory via `reloadConfig()`; persistent versioned storage belongs to Section 4 (PostgreSQL).
 
 ---
@@ -676,7 +775,7 @@ npx vitest run tests/integration  # Run real-HTTP integration tests only
 |---|---|---|---|
 | **HTTP & Proxy Core** | Direct `node:http` / `node:https` + `http.Agent` | Express + `http-proxy` | Full visibility and control over hop-by-hop headers, socket pools, backpressure, and abort signals; slightly more low-level stream wiring (~140 lines). |
 | **Middleware Model** | Onion async `(ctx, next) => Promise<void>` | Separate `pre` and `post` hook arrays | Single stage can wrap timing/logging/circuit-breaking in `try/finally` and short-circuit cleanly. |
-| **Payload Handling** | Direct stream piping (`req -> proxyReq`, `proxyRes -> res`) | Full body buffering in memory | Flat memory usage for large bodies and true chunked streaming; body inspection/caching in Part 3 will selectively tee eligible GET responses. |
+| **Payload Handling** | Direct stream piping (`req -> proxyReq`, `proxyRes -> res`) + bounded tee for eligible `GET` | Full body buffering in memory | Flat memory usage for large payloads and chunked streaming; eligible cached `GET` `200` responses only buffer up to `maxEntryBytes` cleanly without breaking streaming. |
 | **Auth Implementation** | Zero-dep `node:crypto` HS256 JWT + SHA-256 `timingSafeEqual` | `jsonwebtoken` + external middleware | Eliminates supply-chain bloat and teaches exact cryptographic verification mechanics; currently scoped to `HS256` and API keys. |
 | **Routing Data Structure** | Pre-sorted compiled route list | Radix Trie | Clear, tiny (~120 lines), supports `:param`, `*`, `exact`, `prefix`, and instant runtime `replaceRoutes()`; linear in route count (fast up to hundreds of routes). |
 | **Runtime Config Reload** | Atomic validate-then-swap `reloadConfig()` | Restart-only static config or premature DB | Enables zero-downtime config updates and version tracking without introducing PostgreSQL prematurely. |

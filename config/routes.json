@@ -22,6 +22,13 @@
     "baseDelayMs": 50,
     "maxDelayMs": 1000
   },
+  "cache": {
+    "enabled": true,
+    "maxEntries": 500,
+    "maxTotalBytes": 10485760,
+    "maxEntryBytes": 262144,
+    "defaultTtlMs": 5000
+  },
   "server": {
     "host": "127.0.0.1",
     "port": 8080,
@@ -115,7 +122,14 @@
       "id": "inventory-api",
       "pathPrefix": "/api/inventory",
       "service": "inventory-service",
-      "stripPrefix": "/api"
+      "stripPrefix": "/api",
+      "cache": {
+        "enabled": true,
+        "ttlMs": 5000,
+        "swrEnabled": true,
+        "staleWhileRevalidateMs": 10000,
+        "scope": "public"
+      }
     },
     {
       "id": "notifications-api",

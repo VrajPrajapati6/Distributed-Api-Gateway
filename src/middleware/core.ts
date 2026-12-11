@@ -1,4 +1,7 @@
-import type { GatewayConfig } from '../config/types.js';
+import { randomUUID } from 'node:crypto';
+import type { IncomingHttpHeaders, IncomingMessage, ServerResponse } from 'node:http';
+import type { CacheConfig, GatewayConfig, RouteCacheConfig } from '../config/types.js';
+import type { RequestContext } from '../core/context.js';
 import {
   ClientAbortedError,
   GatewayError,
@@ -11,10 +14,18 @@ import {
 import type { Middleware } from '../core/middleware.js';
 import type { UpstreamSelector } from '../core/registry.js';
 import type { Router } from '../core/router.js';
-import type { UpstreamTransport } from '../proxy/httpProxy.js';
+import { buildDownstreamHeaders } from '../proxy/headers.js';
+import type { ResponseCaptureSink, UpstreamTransport } from '../proxy/httpProxy.js';
 import { authenticateRequest, authorizeIdentity } from '../security/auth.js';
 import type { AdmissionController } from '../traffic/admissionController.js';
 import type { CircuitBreaker } from '../traffic/circuitBreaker.js';
+import {
+  buildCacheKey,
+  isCacheableRequest,
+  isCacheableResponse,
+  type CachedResponse,
+  type ResponseCache,
+} from '../traffic/responseCache.js';
 import {
   computeBackoffDelayMs,
   isRequestRetryable,
@@ -22,6 +33,7 @@ import {
   RETRYABLE_UPSTREAM_STATUSES,
   waitForBackoff,
 } from '../traffic/retry.js';
+import type { SingleFlightCoordinator } from '../traffic/singleFlight.js';
 import type { TenantConcurrencyLimiter } from '../traffic/tenantLimiter.js';
 import { buildRateLimitKey, type TokenBucketLimiter } from '../traffic/tokenBucket.js';
 import type { Logger } from '../utils/logger.js';
@@ -303,10 +315,15 @@ export function timeoutMiddleware(getConfig: () => GatewayConfig, selector: Upst
     name: 'timeout',
     async handle(ctx, next) {
       const serviceTimeout = ctx.route ? selector.getService(ctx.route.config.service)?.timeoutMs : undefined;
-      const timeoutMs = ctx.route?.config.timeoutMs ?? serviceTimeout ?? getConfig().server.requestTimeoutMs;
+      const totalBudgetMs = ctx.route?.config.timeoutMs ?? serviceTimeout ?? getConfig().server.requestTimeoutMs;
+      const remainingMs = totalBudgetMs - ctx.elapsedMs();
+      if (remainingMs <= 0) {
+        throw new GatewayTimeoutError(`Request exceeded ${totalBudgetMs}ms timeout`, { timeoutMs: totalBudgetMs });
+      }
+      const timeoutMs = Math.max(1, Math.ceil(remainingMs));
       const timer = setTimeout(() => {
         if (!ctx.abortController.signal.aborted) {
-          ctx.abortController.abort(new GatewayTimeoutError(`Request exceeded ${timeoutMs}ms timeout`, { timeoutMs }));
+          ctx.abortController.abort(new GatewayTimeoutError(`Request exceeded ${totalBudgetMs}ms timeout`, { timeoutMs: totalBudgetMs }));
         }
       }, timeoutMs);
       timer.unref?.();
@@ -320,6 +337,91 @@ export function timeoutMiddleware(getConfig: () => GatewayConfig, selector: Upst
   };
 }
 
+export interface UpstreamExecutionDeps {
+  transport: UpstreamTransport;
+  selector: UpstreamSelector;
+  getConfig: () => GatewayConfig;
+  admission?: AdmissionController;
+  circuitBreaker?: CircuitBreaker;
+}
+
+/** Coordinates LRU response caching, single-flight miss coalescing, and background SWR refreshes. */
+export function responseCacheMiddleware(
+  deps: UpstreamExecutionDeps & {
+    cache: ResponseCache;
+    singleFlight: SingleFlightCoordinator;
+  }
+): Middleware {
+  const { cache, singleFlight, getConfig, selector } = deps;
+
+  return {
+    name: 'responseCache',
+    async handle(ctx, next) {
+      const cfg = getConfig();
+      const routeCfg = ctx.route?.config.cache;
+      if (!ctx.route || !ctx.upstreamPath || !routeCfg || !isCacheableRequest(ctx, cfg.cache)) {
+        await next();
+        return;
+      }
+
+      const cacheKey = buildCacheKey(ctx, routeCfg);
+      if (!cacheKey) {
+        await next();
+        return;
+      }
+
+      const initial = cache.get(cacheKey);
+      if (initial.status === 'fresh') {
+        writeCachedResponse(ctx, initial.entry, 'HIT');
+        return;
+      }
+
+      if (initial.status === 'stale') {
+        writeCachedResponse(ctx, initial.entry, 'STALE');
+        scheduleBackgroundRefresh(ctx, deps, cache, singleFlight, cacheKey, cfg.cache, routeCfg);
+        return;
+      }
+
+      const getRemainingTimeoutMs = () => {
+        const serviceTimeout = selector.getService(ctx.route!.config.service)?.timeoutMs;
+        const budgetMs = ctx.route!.config.timeoutMs ?? serviceTimeout ?? getConfig().server.requestTimeoutMs;
+        return budgetMs - ctx.elapsedMs();
+      };
+
+      while (true) {
+        if (ctx.abortController.signal.aborted) {
+          throw toAbortError(ctx.abortController.signal.reason);
+        }
+
+        const flight = singleFlight.acquireOrWait(cacheKey, ctx.abortController.signal, getRemainingTimeoutMs);
+        if (flight.isLeader) {
+          ctx.responseCapture = createCaptureSink(cache, cacheKey, cfg.cache, routeCfg);
+          if (!ctx.res.headersSent) ctx.res.setHeader('X-Cache', 'MISS');
+          try {
+            await next();
+          } finally {
+            ctx.responseCapture = undefined;
+            flight.release();
+          }
+          return;
+        }
+
+        await flight.wait();
+        const afterWait = cache.get(cacheKey);
+        if (afterWait.status === 'fresh') {
+          writeCachedResponse(ctx, afterWait.entry, 'HIT');
+          return;
+        }
+        if (afterWait.status === 'stale') {
+          writeCachedResponse(ctx, afterWait.entry, 'STALE');
+          scheduleBackgroundRefresh(ctx, deps, cache, singleFlight, cacheKey, cfg.cache, routeCfg);
+          return;
+        }
+      }
+    },
+  };
+}
+
 /** Terminal middleware handling per-attempt service admission, LB selection, circuit breaking, and retries. */
 export function proxyHandlerMiddleware(
   transport: UpstreamTransport,
@@ -328,92 +430,217 @@ export function proxyHandlerMiddleware(
   admission?: AdmissionController,
   circuitBreaker?: CircuitBreaker
 ): Middleware {
+  const deps: UpstreamExecutionDeps = { transport, selector, getConfig, admission, circuitBreaker };
   return {
     name: 'proxyHandler',
     async handle(ctx) {
-      if (!ctx.route || !ctx.upstreamPath) {
-        throw new ServiceUnavailableError('No upstream route resolved for request');
-      }
-
-      const cfg = getConfig();
-      const serviceName = ctx.route.config.service;
-      const service = selector.getService(serviceName);
-      const retryCfg = service?.retry ?? cfg.retry;
-      const canRetry = Boolean(retryCfg?.enabled) && isRequestRetryable(ctx.req, ctx.method);
-      const maxRetries = canRetry ? (retryCfg?.maxRetries ?? 2) : 0;
-      const baseDelayMs = retryCfg?.baseDelayMs ?? 50;
-      const maxDelayMs = retryCfg?.maxDelayMs ?? 1_000;
-      const serviceLimit = service?.maxConcurrentRequests;
-      const triedIds = new Set<string>();
-
-      for (let attempt = 0; attempt <= maxRetries; attempt++) {
-        if (ctx.abortController.signal.aborted) {
-          throw toAbortError(ctx.abortController.signal.reason);
-        }
-
-        if (admission && serviceLimit !== undefined && !admission.tryAcquireService(serviceName, serviceLimit)) {
-          throw new ServiceUnavailableError(`Service "${serviceName}" concurrent request capacity exceeded`, {
-            serviceName,
-            maxConcurrentRequests: serviceLimit,
-          });
-        }
-
-        const hasRemainingRetries = attempt < maxRetries;
-        let shouldBackoff = false;
-        let serviceReleased = false;
-
-        try {
-          const instance = selector.selectInstance(serviceName, ctx, triedIds);
-          ctx.upstream = instance;
-          ctx.upstreamStatusCode = undefined;
-          triedIds.add(instance.id);
-
-          let instanceReleased = false;
-          try {
-            const startedAt = performance.now();
-            await transport.forward(ctx, {
-              target: instance,
-              upstreamPath: ctx.upstreamPath,
-              preserveHostHeader: ctx.route.config.preserveHostHeader ?? service?.preserveHostHeader ?? false,
-              connectTimeoutMs: service?.connectTimeoutMs ?? cfg.server.connectTimeoutMs,
-              connectionPool: service?.connectionPool,
-              suppressStatuses: hasRemainingRetries ? RETRYABLE_UPSTREAM_STATUSES : undefined,
-            });
-
-            if ((ctx.upstreamStatusCode ?? 200) >= 500) {
-              circuitBreaker?.recordFailure(instance);
-            } else {
-              circuitBreaker?.recordSuccess(instance);
-              selector.recordLatency?.(instance, performance.now() - startedAt);
-            }
-            return;
-          } catch (err) {
-            if (!(err instanceof ClientAbortedError)) {
-              circuitBreaker?.recordFailure(instance);
-            }
-            if (!hasRemainingRetries || ctx.res.headersSent || ctx.abortController.signal.aborted || !isRetryableError(err)) {
-              throw err;
-            }
-            shouldBackoff = true;
-          } finally {
-            if (!instanceReleased) {
-              instanceReleased = true;
-              selector.releaseInstance?.(instance, ctx);
-            }
-          }
-        } finally {
-          if (admission && serviceLimit !== undefined && !serviceReleased) {
-            serviceReleased = true;
-            admission.releaseService(serviceName);
-          }
-        }
-
-        if (shouldBackoff) {
-          await waitForBackoff(computeBackoffDelayMs(attempt, baseDelayMs, maxDelayMs), ctx.abortController.signal);
-        }
-      }
+      await executeUpstreamAttempts(ctx, deps);
     },
   };
+}
+
+/** Shared upstream execution path used for live requests and background SWR refreshes. */
+export async function executeUpstreamAttempts(
+  ctx: RequestContext,
+  deps: UpstreamExecutionDeps,
+  options?: { skipDownstreamResponse?: boolean }
+): Promise<void> {
+  if (!ctx.route || !ctx.upstreamPath) {
+    throw new ServiceUnavailableError('No upstream route resolved for request');
+  }
+
+  const { transport, selector, getConfig, admission, circuitBreaker } = deps;
+  const cfg = getConfig();
+  const serviceName = ctx.route.config.service;
+  const service = selector.getService(serviceName);
+  const retryCfg = service?.retry ?? cfg.retry;
+  const canRetry = Boolean(retryCfg?.enabled) && isRequestRetryable(ctx.req, ctx.method);
+  const maxRetries = canRetry ? (retryCfg?.maxRetries ?? 2) : 0;
+  const baseDelayMs = retryCfg?.baseDelayMs ?? 50;
+  const maxDelayMs = retryCfg?.maxDelayMs ?? 1_000;
+  const serviceLimit = service?.maxConcurrentRequests;
+  const triedIds = new Set<string>();
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (ctx.abortController.signal.aborted) {
+      throw toAbortError(ctx.abortController.signal.reason);
+    }
+
+    if (admission && serviceLimit !== undefined && !admission.tryAcquireService(serviceName, serviceLimit)) {
+      throw new ServiceUnavailableError(`Service "${serviceName}" concurrent request capacity exceeded`, {
+        serviceName,
+        maxConcurrentRequests: serviceLimit,
+      });
+    }
+
+    const hasRemainingRetries = attempt < maxRetries;
+    let shouldBackoff = false;
+    let serviceReleased = false;
+
+    try {
+      const instance = selector.selectInstance(serviceName, ctx, triedIds);
+      ctx.upstream = instance;
+      ctx.upstreamStatusCode = undefined;
+      triedIds.add(instance.id);
+
+      let instanceReleased = false;
+      try {
+        const startedAt = performance.now();
+        await transport.forward(ctx, {
+          target: instance,
+          upstreamPath: ctx.upstreamPath,
+          preserveHostHeader: ctx.route.config.preserveHostHeader ?? service?.preserveHostHeader ?? false,
+          connectTimeoutMs: service?.connectTimeoutMs ?? cfg.server.connectTimeoutMs,
+          connectionPool: service?.connectionPool,
+          suppressStatuses: hasRemainingRetries ? RETRYABLE_UPSTREAM_STATUSES : undefined,
+          capture: ctx.responseCapture,
+          skipDownstreamResponse: options?.skipDownstreamResponse,
+        });
+
+        if ((ctx.upstreamStatusCode ?? 200) >= 500) {
+          circuitBreaker?.recordFailure(instance);
+        } else {
+          circuitBreaker?.recordSuccess(instance);
+          selector.recordLatency?.(instance, performance.now() - startedAt);
+        }
+        return;
+      } catch (err) {
+        if (!(err instanceof ClientAbortedError)) {
+          circuitBreaker?.recordFailure(instance);
+        }
+        const headersCommitted = !options?.skipDownstreamResponse && ctx.res.headersSent;
+        if (!hasRemainingRetries || headersCommitted || ctx.abortController.signal.aborted || !isRetryableError(err)) {
+          throw err;
+        }
+        shouldBackoff = true;
+      } finally {
+        if (!instanceReleased) {
+          instanceReleased = true;
+          selector.releaseInstance?.(instance, ctx);
+        }
+      }
+    } finally {
+      if (admission && serviceLimit !== undefined && !serviceReleased) {
+        serviceReleased = true;
+        admission.releaseService(serviceName);
+      }
+    }
+
+    if (shouldBackoff) {
+      await waitForBackoff(computeBackoffDelayMs(attempt, baseDelayMs, maxDelayMs), ctx.abortController.signal);
+    }
+  }
+}
+
+function createCaptureSink(
+  cache: ResponseCache,
+  cacheKey: string,
+  globalCfg: CacheConfig | undefined,
+  routeCfg: RouteCacheConfig
+): ResponseCaptureSink {
+  const maxBytes = Math.min(cache.maxEntryBytes, routeCfg.maxEntryBytes ?? cache.maxEntryBytes, cache.maxTotalBytes);
+  const ttlMs = routeCfg.ttlMs ?? globalCfg?.defaultTtlMs ?? 10_000;
+  const staleWhileRevalidateMs = routeCfg.swrEnabled ? routeCfg.staleWhileRevalidateMs : undefined;
+
+  return {
+    maxBytes,
+    shouldCapture: (statusCode, headers) => isCacheableResponse(statusCode, headers, routeCfg.varyHeaders),
+    onComplete: (captured) => {
+      cache.set(cacheKey, {
+        statusCode: captured.statusCode,
+        headers: captured.headers,
+        body: captured.body,
+        ttlMs,
+        staleWhileRevalidateMs,
+        maxEntryBytes: routeCfg.maxEntryBytes,
+      });
+    },
+  };
+}
+
+function scheduleBackgroundRefresh(
+  ctx: RequestContext,
+  deps: UpstreamExecutionDeps,
+  cache: ResponseCache,
+  singleFlight: SingleFlightCoordinator,
+  cacheKey: string,
+  globalCfg: CacheConfig | undefined,
+  routeCfg: RouteCacheConfig
+): void {
+  const route = ctx.route!;
+  const upstreamPath = ctx.upstreamPath!;
+  const clonedHeaders: IncomingHttpHeaders = { ...ctx.req.headers };
+  delete clonedHeaders['content-length'];
+  delete clonedHeaders['transfer-encoding'];
+
+  const snapshot = {
+    method: 'GET',
+    url: new URL(ctx.url.href),
+    clientIp: ctx.clientIp,
+    route,
+    upstreamPath,
+    identity: ctx.identity,
+    traceId: ctx.traceId,
+    headers: clonedHeaders,
+  };
+
+  singleFlight.triggerBackgroundRefresh(cacheKey, async (shutdownSignal) => {
+    if (shutdownSignal.aborted) return;
+
+    const bgAbort = new AbortController();
+    const onShutdown = () => bgAbort.abort(shutdownSignal.reason);
+    shutdownSignal.addEventListener('abort', onShutdown, { once: true });
+
+    const cfg = deps.getConfig();
+    const serviceTimeout = deps.selector.getService(route.config.service)?.timeoutMs;
+    const timeoutMs = route.config.timeoutMs ?? serviceTimeout ?? cfg.server.requestTimeoutMs;
+    const timer = setTimeout(() => {
+      if (!bgAbort.signal.aborted) {
+        bgAbort.abort(new GatewayTimeoutError(`Background refresh exceeded ${timeoutMs}ms timeout`, { timeoutMs }));
+      }
+    }, timeoutMs);
+    timer.unref?.();
+
+    const startNs = process.hrtime.bigint();
+    const bgCtx: RequestContext = {
+      requestId: randomUUID(),
+      traceId: snapshot.traceId,
+      req: { headers: snapshot.headers, readableEnded: true } as unknown as IncomingMessage,
+      res: undefined as unknown as ServerResponse,
+      method: snapshot.method,
+      url: snapshot.url,
+      clientIp: snapshot.clientIp,
+      abortController: bgAbort,
+      route: snapshot.route,
+      upstreamPath: snapshot.upstreamPath,
+      identity: snapshot.identity,
+      responseCapture: createCaptureSink(cache, cacheKey, globalCfg, routeCfg),
+      shortCircuited: false,
+      state: new Map<string, unknown>(),
+      elapsedMs: () => Number(process.hrtime.bigint() - startNs) / 1_000_000,
+    };
+
+    try {
+      await executeUpstreamAttempts(bgCtx, deps, { skipDownstreamResponse: true });
+    } finally {
+      clearTimeout(timer);
+      shutdownSignal.removeEventListener('abort', onShutdown);
+    }
+  });
+}
+
+function writeCachedResponse(ctx: RequestContext, entry: CachedResponse, cacheStatus: 'HIT' | 'STALE'): void {
+  if (ctx.res.headersSent || ctx.res.destroyed || ctx.res.writableEnded) return;
+  const outHeaders = buildDownstreamHeaders(entry.headers, {
+    requestId: ctx.requestId,
+    traceId: ctx.traceId,
+  });
+  outHeaders['content-length'] = String(entry.body.byteLength);
+  outHeaders['x-cache'] = cacheStatus;
+  ctx.upstreamStatusCode = entry.statusCode;
+  ctx.shortCircuited = true;
+  ctx.res.writeHead(entry.statusCode, outHeaders);
+  ctx.res.end(entry.body);
 }
 
 const toAbortError = (reason: unknown): Error =>

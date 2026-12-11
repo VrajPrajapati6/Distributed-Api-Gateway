@@ -6,7 +6,7 @@ const HOP_BY_HOP = new Set([
   'proxy-connection', 'te', 'trailers', 'transfer-encoding', 'upgrade',
 ]);
 
-function copyEndToEndHeaders(source: IncomingHttpHeaders): OutgoingHttpHeaders {
+export function copyEndToEndHeaders(source: IncomingHttpHeaders): OutgoingHttpHeaders {
   const blocked = new Set(HOP_BY_HOP);
   const conn = source.connection;
   for (const entry of Array.isArray(conn) ? conn : conn ? [conn] : []) {

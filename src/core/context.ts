@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { AuthIdentity } from '../security/auth.js';
+import type { ResponseCaptureSink } from '../proxy/httpProxy.js';
 import { BadRequestError } from './errors.js';
 import type { UpstreamInstance } from './registry.js';
 import type { MatchedRoute } from './router.js';
@@ -19,6 +20,7 @@ export interface RequestContext {
   upstreamPath?: string;
   upstreamStatusCode?: number;
   identity?: AuthIdentity;
+  responseCapture?: ResponseCaptureSink;
   shortCircuited: boolean;
   readonly state: Map<string, unknown>;
   elapsedMs(): number;

@@ -2,6 +2,8 @@ import { readFile } from 'node:fs/promises';
 import type { LogLevel } from '../utils/logger.js';
 import type {
   ApiKeyConfig,
+  CacheConfig,
+  CacheScope,
   CircuitBreakerConfig,
   GatewayConfig,
   HealthCheckConfig,
@@ -9,6 +11,7 @@ import type {
   RateLimitConfig,
   RateLimitStrategy,
   RetryConfig,
+  RouteCacheConfig,
   RouteConfig,
   SecurityConfig,
   ServerConfig,
@@ -143,7 +146,27 @@ export function applyEnvOverrides(
     };
   }
 
-  return { ...input, loadBalancing, ewmaAlpha, healthCheck, circuitBreaker, retry, server, security, rateLimit };
+  let cache = input.cache ? { ...input.cache } : undefined;
+  if (
+    env.GATEWAY_CACHE_ENABLED !== undefined ||
+    env.GATEWAY_CACHE_MAX_ENTRIES !== undefined ||
+    env.GATEWAY_CACHE_MAX_TOTAL_BYTES !== undefined ||
+    env.GATEWAY_CACHE_MAX_ENTRY_BYTES !== undefined ||
+    env.GATEWAY_CACHE_DEFAULT_TTL_MS !== undefined
+  ) {
+    cache = {
+      ...(cache ?? {}),
+      enabled: env.GATEWAY_CACHE_ENABLED !== undefined
+        ? env.GATEWAY_CACHE_ENABLED === 'true'
+        : (cache?.enabled ?? true),
+      ...(env.GATEWAY_CACHE_MAX_ENTRIES !== undefined && { maxEntries: Number(env.GATEWAY_CACHE_MAX_ENTRIES) }),
+      ...(env.GATEWAY_CACHE_MAX_TOTAL_BYTES !== undefined && { maxTotalBytes: Number(env.GATEWAY_CACHE_MAX_TOTAL_BYTES) }),
+      ...(env.GATEWAY_CACHE_MAX_ENTRY_BYTES !== undefined && { maxEntryBytes: Number(env.GATEWAY_CACHE_MAX_ENTRY_BYTES) }),
+      ...(env.GATEWAY_CACHE_DEFAULT_TTL_MS !== undefined && { defaultTtlMs: Number(env.GATEWAY_CACHE_DEFAULT_TTL_MS) }),
+    };
+  }
+
+  return { ...input, loadBalancing, ewmaAlpha, healthCheck, circuitBreaker, retry, cache, server, security, rateLimit };
 }
 
 export function validateGatewayConfig(input: GatewayConfigInput): GatewayConfig {
@@ -173,6 +196,7 @@ export function validateGatewayConfig(input: GatewayConfigInput): GatewayConfig 
   if (input.healthCheck) validateHealthCheck(input.healthCheck);
   if (input.circuitBreaker) validateCircuitBreaker(input.circuitBreaker, 'circuitBreaker');
   if (input.retry) validateRetry(input.retry, 'retry');
+  if (input.cache) validateCache(input.cache);
   if (input.defaultTenantMaxConcurrentRequests !== undefined) {
     assertPositiveInt(input.defaultTenantMaxConcurrentRequests, 'defaultTenantMaxConcurrentRequests');
   }
@@ -222,7 +246,8 @@ export function validateGatewayConfig(input: GatewayConfigInput): GatewayConfig 
     if (!services[route.service]) throw new Error(`Invalid config: route "${route.id}" references unknown service "${route.service}"`);
     if (route.timeoutMs !== undefined) assertPositive(route.timeoutMs, `routes.${route.id}.timeoutMs`);
     if (route.rateLimit) validateRateLimit(route.rateLimit, `routes.${route.id}.rateLimit`);
-    return { ...route, methods: route.methods?.map((m) => m.toUpperCase()) };
+    const normalizedCache = route.cache ? validateRouteCache(route, input.cache) : undefined;
+    return { ...route, ...(normalizedCache && { cache: normalizedCache }), methods: route.methods?.map((m) => m.toUpperCase()) };
   });
 
   return {
@@ -232,6 +257,7 @@ export function validateGatewayConfig(input: GatewayConfigInput): GatewayConfig 
     healthCheck: input.healthCheck,
     circuitBreaker: input.circuitBreaker,
     retry: input.retry,
+    cache: input.cache,
     server,
     security: input.security,
     rateLimit: input.rateLimit,
@@ -244,6 +270,12 @@ export function validateGatewayConfig(input: GatewayConfigInput): GatewayConfig 
 
 const VALID_STRATEGIES = new Set<RateLimitStrategy>(['ip', 'apiKey', 'route', 'tenant']);
 const VALID_LB_STRATEGIES = new Set<LoadBalancingStrategy>(['round-robin', 'least-connections']);
+const VALID_CACHE_SCOPES = new Set<CacheScope>(['public', 'tenant', 'identity']);
+const HEADER_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9a-zA-Z]+$/;
+const UNSAFE_VARY_HEADERS = new Set(['authorization', 'x-api-key', 'cookie', 'proxy-authorization']);
+const MAX_CACHE_ENTRIES = 100_000;
+const MAX_CACHE_TOTAL_BYTES = 512 * 1024 * 1024;
+const MAX_CACHE_TTL_MS = 86_400_000;
 
 function validateHealthCheck(cfg: HealthCheckConfig): void {
   if (typeof cfg.enabled !== 'boolean') throw new Error('Invalid config: healthCheck.enabled must be a boolean');
@@ -271,6 +303,74 @@ function validateRetry(cfg: RetryConfig, label: string): void {
   if (cfg.baseDelayMs !== undefined && cfg.maxDelayMs !== undefined && cfg.maxDelayMs < cfg.baseDelayMs) {
     throw new Error(`Invalid config: ${label}.maxDelayMs must be >= baseDelayMs`);
   }
+}
+
+function validateCache(cfg: CacheConfig): void {
+  if (typeof cfg.enabled !== 'boolean') throw new Error('Invalid config: cache.enabled must be a boolean');
+  if (cfg.maxEntries !== undefined) {
+    assertPositiveInt(cfg.maxEntries, 'cache.maxEntries');
+    if (cfg.maxEntries > MAX_CACHE_ENTRIES) throw new Error(`Invalid config: cache.maxEntries must be <= ${MAX_CACHE_ENTRIES}`);
+  }
+  if (cfg.maxTotalBytes !== undefined) {
+    assertPositiveInt(cfg.maxTotalBytes, 'cache.maxTotalBytes');
+    if (cfg.maxTotalBytes > MAX_CACHE_TOTAL_BYTES) throw new Error(`Invalid config: cache.maxTotalBytes must be <= ${MAX_CACHE_TOTAL_BYTES}`);
+  }
+  if (cfg.maxEntryBytes !== undefined) {
+    assertPositiveInt(cfg.maxEntryBytes, 'cache.maxEntryBytes');
+    const maxTotal = cfg.maxTotalBytes ?? 10 * 1024 * 1024;
+    if (cfg.maxEntryBytes > maxTotal) throw new Error('Invalid config: cache.maxEntryBytes must be <= cache.maxTotalBytes');
+  }
+  if (cfg.defaultTtlMs !== undefined) {
+    assertPositive(cfg.defaultTtlMs, 'cache.defaultTtlMs');
+    if (cfg.defaultTtlMs > MAX_CACHE_TTL_MS) throw new Error(`Invalid config: cache.defaultTtlMs must be <= ${MAX_CACHE_TTL_MS}`);
+  }
+}
+
+function validateRouteCache(route: RouteConfig, globalCache?: CacheConfig): RouteCacheConfig {
+  const cfg = route.cache!;
+  const label = `routes.${route.id}.cache`;
+  if (typeof cfg.enabled !== 'boolean') throw new Error(`Invalid config: ${label}.enabled must be a boolean`);
+  if (cfg.ttlMs !== undefined) {
+    assertPositive(cfg.ttlMs, `${label}.ttlMs`);
+    if (cfg.ttlMs > MAX_CACHE_TTL_MS) throw new Error(`Invalid config: ${label}.ttlMs must be <= ${MAX_CACHE_TTL_MS}`);
+  }
+  if (cfg.swrEnabled !== undefined && typeof cfg.swrEnabled !== 'boolean') {
+    throw new Error(`Invalid config: ${label}.swrEnabled must be a boolean`);
+  }
+  if (cfg.staleWhileRevalidateMs !== undefined) {
+    assertPositive(cfg.staleWhileRevalidateMs, `${label}.staleWhileRevalidateMs`);
+    if (cfg.staleWhileRevalidateMs > MAX_CACHE_TTL_MS) {
+      throw new Error(`Invalid config: ${label}.staleWhileRevalidateMs must be <= ${MAX_CACHE_TTL_MS}`);
+    }
+  }
+  if (cfg.swrEnabled && cfg.staleWhileRevalidateMs === undefined) {
+    throw new Error(`Invalid config: ${label}.staleWhileRevalidateMs is required when swrEnabled is true`);
+  }
+  if (cfg.scope !== undefined && !VALID_CACHE_SCOPES.has(cfg.scope)) {
+    throw new Error(`Invalid config: ${label}.scope must be "public", "tenant", or "identity"`);
+  }
+  if (cfg.scope === 'public' && route.auth?.required) {
+    throw new Error(`Invalid config: ${label}.scope cannot be "public" when auth.required is true`);
+  }
+  if (cfg.maxEntryBytes !== undefined) {
+    assertPositiveInt(cfg.maxEntryBytes, `${label}.maxEntryBytes`);
+    const maxTotal = globalCache?.maxTotalBytes ?? 10 * 1024 * 1024;
+    if (cfg.maxEntryBytes > maxTotal) throw new Error(`Invalid config: ${label}.maxEntryBytes must be <= cache.maxTotalBytes`);
+  }
+  let varyHeaders: string[] | undefined;
+  if (cfg.varyHeaders !== undefined) {
+    if (!Array.isArray(cfg.varyHeaders)) throw new Error(`Invalid config: ${label}.varyHeaders must be an array`);
+    const normalized = new Set<string>();
+    for (const raw of cfg.varyHeaders) {
+      const name = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
+      if (!name || !HEADER_TOKEN_RE.test(name) || UNSAFE_VARY_HEADERS.has(name)) {
+        throw new Error(`Invalid config: ${label}.varyHeaders contains invalid or unsafe header "${String(raw)}"`);
+      }
+      normalized.add(name);
+    }
+    varyHeaders = [...normalized];
+  }
+  return varyHeaders !== undefined ? { ...cfg, varyHeaders } : cfg;
 }
 
 function assertPositiveInt(value: number, label: string): void {
