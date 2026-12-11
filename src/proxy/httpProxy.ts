@@ -11,7 +11,7 @@ import { buildDownstreamHeaders, buildUpstreamHeaders } from './headers.js';
 export interface ResponseCaptureSink {
   maxBytes: number;
   shouldCapture(statusCode: number, headers: http.IncomingHttpHeaders): boolean;
-  onComplete(captured: { statusCode: number; headers: http.IncomingHttpHeaders; body: Buffer }): void;
+  onComplete(captured: { statusCode: number; headers: http.IncomingHttpHeaders; body: Buffer }): void | Promise<void>;
 }
 
 export interface ForwardOptions {
@@ -48,7 +48,7 @@ export class HttpProxyClient implements UpstreamTransport {
       let settled = false;
       let upstreamRes: http.IncomingMessage | undefined;
       let connectTimer: ReturnType<typeof setTimeout> | undefined;
-      let onCaptureComplete: (() => void) | undefined;
+      let onCaptureComplete: (() => void | Promise<void>) | undefined;
       let onCaptureDiscard: (() => void) | undefined;
 
       const settle = (err?: Error) => {
@@ -69,8 +69,10 @@ export class HttpProxyClient implements UpstreamTransport {
       };
 
       const onResFinish = () => {
-        onCaptureComplete?.();
-        settle();
+        void Promise.resolve(onCaptureComplete?.()).then(
+          () => settle(),
+          (err) => settle(err instanceof Error ? err : new Error(String(err)))
+        );
       };
       const onResClose = () => {
         if (!ctx.res.writableFinished) {
@@ -181,15 +183,16 @@ export class HttpProxyClient implements UpstreamTransport {
           });
         }
 
-        const publishCapturedIfComplete = () => {
-          if (chunks !== null && res.complete && !signal.aborted) {
-            capture!.onComplete({
+        const publishCapturedIfComplete = (): void | Promise<void> => {
+          const captured = chunks;
+          chunks = null;
+          if (captured !== null && res.complete && !signal.aborted) {
+            return capture!.onComplete({
               statusCode: ctx.upstreamStatusCode ?? 200,
               headers: res.headers,
-              body: Buffer.concat(chunks, capturedBytes),
+              body: Buffer.concat(captured, capturedBytes),
             });
           }
-          chunks = null;
         };
         onCaptureComplete = publishCapturedIfComplete;
         onCaptureDiscard = () => { chunks = null; };
@@ -214,8 +217,10 @@ export class HttpProxyClient implements UpstreamTransport {
 
         if (opts.skipDownstreamResponse) {
           res.once('end', () => {
-            publishCapturedIfComplete();
-            settle();
+            void Promise.resolve(publishCapturedIfComplete()).then(
+              () => settle(),
+              (err) => settle(err instanceof Error ? err : new Error(String(err)))
+            );
           });
           if (chunks === null) res.resume();
           return;

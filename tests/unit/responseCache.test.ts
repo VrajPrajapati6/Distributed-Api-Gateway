@@ -4,10 +4,13 @@ import type { RequestContext } from '../../src/core/context.js';
 import type { RouteCacheConfig } from '../../src/config/types.js';
 import {
   buildCacheKey,
+  buildRedisResponseCacheKey,
   isCacheableRequest,
   isCacheableResponse,
+  RedisResponseCache,
   ResponseCache,
 } from '../../src/traffic/responseCache.js';
+import { StructuredLogger } from '../../src/utils/logger.js';
 
 function makeContext(overrides?: Partial<RequestContext> & { cache?: RouteCacheConfig; headers?: Record<string, string> }): RequestContext {
   const headers = overrides?.headers ?? {};
@@ -120,5 +123,90 @@ describe('ResponseCache (LRU + TTL + Byte Bounds)', () => {
     expect(isCacheableResponse(200, { vary: '*' })).toBe(false);
     expect(isCacheableResponse(200, { vary: 'Accept-Encoding' }, ['accept-language'])).toBe(false);
     expect(isCacheableResponse(200, { vary: 'Accept-Language' }, ['accept-language'])).toBe(true);
+  });
+});
+
+describe('RedisResponseCache', () => {
+  it('stores, reconstructs Buffer responses, handles TTL/SWR deadlines, invalidates, and enforces maxEntryBytes', async () => {
+    let nowEpoch = 10_000;
+    const rawStore = new Map<string, { val: string; ttlSec?: number }>();
+    const fakeRedis = {
+      async get(key: string) {
+        return rawStore.get(key)?.val ?? null;
+      },
+      async set(key: string, value: string, ttlSeconds?: number) {
+        rawStore.set(key, { val: value, ttlSec: ttlSeconds });
+      },
+      async delete(key: string) {
+        return rawStore.delete(key) ? 1 : 0;
+      },
+    };
+
+    const cacheA = new RedisResponseCache(
+      fakeRedis,
+      new StructuredLogger('silent'),
+      () => ({ maxTotalBytes: 1024, maxEntryBytes: 50, redisTimeoutMs: 500 }),
+      () => nowEpoch
+    );
+    const cacheB = new RedisResponseCache(
+      fakeRedis,
+      new StructuredLogger('silent'),
+      () => ({ maxTotalBytes: 1024, maxEntryBytes: 50, redisTimeoutMs: 500 }),
+      () => nowEpoch
+    );
+
+    const key = buildCacheKey(makeContext({ headers: {} }), { enabled: true, scope: 'public', ttlMs: 500 })!;
+    expect(buildRedisResponseCacheKey(key).startsWith('rc:')).toBe(true);
+
+    // Oversized entry rejected before calling Redis
+    expect(await cacheA.set(key, { statusCode: 200, headers: {}, body: Buffer.alloc(51, 'x'), ttlMs: 500 })).toBe(false);
+    expect(rawStore.size).toBe(0);
+
+    // Instance A writes -> Instance B gets fresh reconstructed response
+    expect(await cacheA.set(key, {
+      statusCode: 200,
+      headers: { 'content-type': 'application/json', 'x-request-id': 'req-old' },
+      body: Buffer.from('{"ok":true}'),
+      ttlMs: 500,
+      staleWhileRevalidateMs: 300,
+    })).toBe(true);
+
+    const hitB = await cacheB.get(key);
+    expect(hitB.status).toBe('fresh');
+    if (hitB.status !== 'fresh') throw new Error('Expected fresh');
+    expect(hitB.entry.body.toString()).toBe('{"ok":true}');
+    expect(hitB.entry.headers['x-request-id']).toBeUndefined();
+
+    // Advance into stale window [10_500, 10_800)
+    nowEpoch = 10_600;
+    const staleB = await cacheB.get(key);
+    expect(staleB.status).toBe('stale');
+
+    // Past staleUntil -> miss
+    nowEpoch = 10_800;
+    expect((await cacheB.get(key)).status).toBe('miss');
+
+    // Invalidation removes entry immediately
+    nowEpoch = 10_000;
+    await cacheA.set(key, { statusCode: 200, headers: {}, body: Buffer.from('v2'), ttlMs: 5000 });
+    expect(await cacheB.delete(key)).toBe(true);
+    expect((await cacheA.get(key)).status).toBe('miss');
+  });
+
+  it('bypasses cleanly to miss (bypassCache=true) when Redis lookup errors or times out', async () => {
+    const cacheErr = new RedisResponseCache(
+      {
+        async get() { throw new Error('ECONNREFUSED'); },
+        async set() { throw new Error('ECONNREFUSED'); },
+        async delete() { throw new Error('ECONNREFUSED'); },
+      },
+      new StructuredLogger('silent'),
+      () => ({ redisTimeoutMs: 50 })
+    );
+
+    const res = await cacheErr.get('k1');
+    expect(res).toEqual({ status: 'miss', bypassCache: true });
+    expect(await cacheErr.set('k1', { statusCode: 200, headers: {}, body: Buffer.from('ok'), ttlMs: 1000 })).toBe(false);
+    await expect(cacheErr.delete('k1')).rejects.toThrow(/ECONNREFUSED/);
   });
 });

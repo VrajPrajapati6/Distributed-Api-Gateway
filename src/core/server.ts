@@ -25,10 +25,11 @@ import { AdmissionController } from '../traffic/admissionController.js';
 import { CircuitBreaker } from '../traffic/circuitBreaker.js';
 import { HealthChecker } from '../traffic/healthChecker.js';
 import { LoadBalancer } from '../traffic/loadBalancer.js';
-import { ResponseCache } from '../traffic/responseCache.js';
+import { RedisResponseCache, ResponseCache } from '../traffic/responseCache.js';
 import { SingleFlightCoordinator } from '../traffic/singleFlight.js';
 import { TenantConcurrencyLimiter } from '../traffic/tenantLimiter.js';
-import { TokenBucketLimiter } from '../traffic/tokenBucket.js';
+import { RedisTokenBucketLimiter, TokenBucketLimiter } from '../traffic/tokenBucket.js';
+import { RedisClientManager } from '../infra/redis.js';
 import { StructuredLogger, type Logger } from '../utils/logger.js';
 
 export interface GatewayServerOptions {
@@ -41,10 +42,13 @@ export interface GatewayServerOptions {
   agentPool?: AgentPool;
   transport?: UpstreamTransport;
   rateLimiter?: TokenBucketLimiter;
+  redisRateLimiter?: RedisTokenBucketLimiter;
   tenantLimiter?: TenantConcurrencyLimiter;
   admissionController?: AdmissionController;
   responseCache?: ResponseCache;
+  redisCache?: RedisResponseCache;
   singleFlight?: SingleFlightCoordinator;
+  redis?: RedisClientManager;
   routeStageMiddlewares?: MiddlewareInput[];
 }
 
@@ -59,10 +63,13 @@ export class GatewayServer {
   readonly agentPool: AgentPool;
   readonly transport: UpstreamTransport;
   readonly rateLimiter: TokenBucketLimiter;
+  readonly redisRateLimiter: RedisTokenBucketLimiter;
   readonly tenantLimiter: TenantConcurrencyLimiter;
   readonly admissionController: AdmissionController;
   readonly responseCache: ResponseCache;
+  readonly redisCache: RedisResponseCache;
   readonly singleFlight: SingleFlightCoordinator;
+  readonly redis: RedisClientManager;
   readonly pipeline: PipelineEngine;
 
   private readonly server: http.Server;
@@ -94,6 +101,9 @@ export class GatewayServer {
     this.admissionController = options.admissionController ?? new AdmissionController();
     this.responseCache = options.responseCache ?? new ResponseCache(() => this.activeConfig.cache);
     this.singleFlight = options.singleFlight ?? new SingleFlightCoordinator();
+    this.redis = options.redis ?? new RedisClientManager(() => this.activeConfig.redis, this.logger);
+    this.redisRateLimiter = options.redisRateLimiter ?? new RedisTokenBucketLimiter(this.redis);
+    this.redisCache = options.redisCache ?? new RedisResponseCache(this.redis, this.logger, () => this.activeConfig.cache);
 
     this.pipeline = new PipelineEngine()
       .use(requestContextMiddleware())
@@ -110,6 +120,18 @@ export class GatewayServer {
               configVersion: this.activeConfig.version ?? '1.0.0',
               uptimeSec: Number(process.uptime().toFixed(2)),
               pools: this.agentPool.getStats(),
+              redis: this.redis.getStatus(),
+            }));
+            return;
+          }
+          if (ctx.method === 'GET' && ctx.url.pathname === '/_gateway/health/redis') {
+            const redisHealth = await this.redis.checkHealth();
+            const statusCode = !redisHealth.enabled || redisHealth.connected ? 200 : 503;
+            ctx.res.writeHead(statusCode, { 'Content-Type': 'application/json; charset=utf-8' });
+            ctx.res.end(JSON.stringify({
+              service: 'api-gateway',
+              gatewayStatus: 'ok',
+              redis: redisHealth,
             }));
             return;
           }
@@ -119,10 +141,11 @@ export class GatewayServer {
       .use(gatewayAdmissionMiddleware(getConfig, this.admissionController))
       .use(routeResolverMiddleware(this.router))
       .use(authMiddleware(getConfig))
-      .use(rateLimitMiddleware(getConfig, this.rateLimiter))
+      .use(rateLimitMiddleware(getConfig, this.rateLimiter, this.redisRateLimiter))
       .use(tenantConcurrencyMiddleware(getConfig, this.tenantLimiter))
       .use(responseCacheMiddleware({
         cache: this.responseCache,
+        redisCache: this.redisCache,
         singleFlight: this.singleFlight,
         transport: this.transport,
         selector: this.loadBalancer,
@@ -156,9 +179,19 @@ export class GatewayServer {
     return this.activeConfig;
   }
 
+  /** Invalidates a cached entry across local and (when enabled) shared Redis cache storage. */
+  async invalidateCache(cacheKey: string): Promise<boolean> {
+    const localRemoved = this.responseCache.delete(cacheKey);
+    const redisEnabled = this.activeConfig.cache?.backend === 'redis' || this.redis.getStatus().connected;
+    if (!redisEnabled) return localRemoved;
+    const redisRemoved = await this.redisCache.delete(cacheKey);
+    return localRemoved || redisRemoved;
+  }
+
   /** Atomically validates and swaps routes, services, and security settings at runtime. */
   reloadConfig(nextInput: GatewayConfigInput): GatewayConfig {
     const validated = validateGatewayConfig(nextInput);
+    const prevRedis = JSON.stringify(this.activeConfig.redis ?? null);
     this.router.replaceRoutes(validated.routes);
     this.registry.replaceServices(validated.services);
     this.circuitBreaker.clear();
@@ -166,7 +199,12 @@ export class GatewayServer {
     this.loadBalancer.reset();
     this.activeConfig = validated;
     this.applyServerTimeouts(validated);
-    if (this.running) this.healthChecker.start();
+    if (this.running) {
+      this.healthChecker.start();
+      if (prevRedis !== JSON.stringify(validated.redis ?? null)) {
+        void this.redis.disconnect().then(() => this.redis.connect());
+      }
+    }
     this.logger.info('Gateway configuration reloaded', {
       version: validated.version,
       routeCount: validated.routes.length,
@@ -175,7 +213,8 @@ export class GatewayServer {
     return validated;
   }
 
-  start(): Promise<{ host: string; port: number }> {
+  async start(): Promise<{ host: string; port: number }> {
+    await this.redis.connect();
     return new Promise((resolve, reject) => {
       this.server.once('error', reject);
       this.server.listen(this.activeConfig.server.port, this.activeConfig.server.host, () => {
@@ -207,6 +246,7 @@ export class GatewayServer {
         new Promise<void>((r) => setTimeout(r, this.activeConfig.server.shutdownTimeoutMs).unref?.()),
       ]);
     }
+    await this.redis.disconnect();
     this.agentPool.destroyAll();
     this.server.closeIdleConnections?.();
     this.server.closeAllConnections?.();

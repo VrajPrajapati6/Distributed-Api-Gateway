@@ -1,7 +1,14 @@
 import http from 'node:http';
 import { describe, expect, it } from 'vitest';
 import { createRequestContext } from '../../src/core/context.js';
-import { buildRateLimitKey, TokenBucketLimiter } from '../../src/traffic/tokenBucket.js';
+import { ServiceUnavailableError } from '../../src/core/errors.js';
+import {
+  buildRateLimitKey,
+  buildRedisRateLimitKey,
+  RedisTokenBucketLimiter,
+  TOKEN_BUCKET_LUA,
+  TokenBucketLimiter,
+} from '../../src/traffic/tokenBucket.js';
 
 function makeContext(opts: {
   remoteAddress?: string;
@@ -118,5 +125,96 @@ describe('TokenBucketLimiter', () => {
     verifiedApiCtx.identity = { subject: 'client-1', tenantId: 'tenant-alpha', scheme: 'apiKey', roles: [], scopes: [] };
     expect(buildRateLimitKey(verifiedApiCtx, 'apiKey', 'route:orders-api')).toBe('route:orders-api:apikey:client-1');
     expect(buildRateLimitKey(verifiedApiCtx, 'tenant', 'global')).toBe('global:tenant:tenant-alpha');
+  });
+
+  it('derives deterministic hashed Redis keys without exposing raw secrets', () => {
+    const ctxA = makeContext({ headers: { 'x-api-key': 'secret-raw-token' }, routeId: 'orders-api', subject: 'sub-1', scheme: 'apiKey' });
+    const ctxB = makeContext({ headers: { 'x-api-key': 'secret-raw-token' }, routeId: 'orders-api', subject: 'sub-1', scheme: 'apiKey' });
+
+    const redisKeyA = buildRedisRateLimitKey(ctxA, 'apiKey', 'route:orders-api');
+    const redisKeyB = buildRedisRateLimitKey(ctxB, 'apiKey', 'route:orders-api');
+    expect(redisKeyA).toBe(redisKeyB);
+    expect(redisKeyA.startsWith('rl:apiKey:')).toBe(true);
+    expect(redisKeyA).not.toContain('secret-raw-token');
+  });
+});
+
+describe('RedisTokenBucketLimiter', () => {
+  function createAtomicSimRedis(getNowMs: () => number) {
+    const buckets = new Map<string, { tokens: number; lastRefillMs: number; ttlMs: number }>();
+    return {
+      buckets,
+      async eval(script: string, keys: string[] = [], args: Array<string | number> = []) {
+        expect(script).toBe(TOKEN_BUCKET_LUA);
+        const key = keys[0]!;
+        const capacity = Number(args[0]);
+        const refillRate = Number(args[1]);
+        const ttlMs = Number(args[2]);
+        const now = getNowMs();
+        const prev = buckets.get(key);
+        let tokens = prev
+          ? Math.min(capacity, prev.tokens + (Math.max(0, now - prev.lastRefillMs) / 1000) * refillRate)
+          : capacity;
+        let allowed = 0;
+        let remaining = 0;
+        let retryAfterSec = 0;
+        if (tokens >= 1) {
+          allowed = 1;
+          tokens -= 1;
+          remaining = Math.floor(tokens);
+        } else {
+          retryAfterSec = Math.max(1, Math.ceil((1 - tokens) / refillRate));
+        }
+        buckets.set(key, { tokens, lastRefillMs: now, ttlMs });
+        return [allowed, remaining, retryAfterSec];
+      },
+    };
+  }
+
+  it('shares atomic bucket consumption across two limiter instances and handles refill + Retry-After', async () => {
+    let nowMs = 1_000;
+    const sim = createAtomicSimRedis(() => nowMs);
+    const limiterA = new RedisTokenBucketLimiter(sim);
+    const limiterB = new RedisTokenBucketLimiter(sim);
+    const rule = { capacity: 3, refillRate: 0.5 }; // 1 token per 2s
+
+    expect(await limiterA.consume('rl:shared', rule)).toEqual({ allowed: true, limit: 3, remaining: 2, retryAfterSeconds: 0 });
+    expect(await limiterB.consume('rl:shared', rule)).toEqual({ allowed: true, limit: 3, remaining: 1, retryAfterSeconds: 0 });
+    expect(await limiterA.consume('rl:shared', rule)).toEqual({ allowed: true, limit: 3, remaining: 0, retryAfterSeconds: 0 });
+    expect(await limiterB.consume('rl:shared', rule)).toEqual({ allowed: false, limit: 3, remaining: 0, retryAfterSeconds: 2 });
+
+    // Advance clock 2s -> 1 token refilled cleanly across both limiters
+    nowMs += 2_000;
+    expect(await limiterB.consume('rl:shared', rule)).toEqual({ allowed: true, limit: 3, remaining: 0, retryAfterSeconds: 0 });
+    expect(sim.buckets.get('rl:shared')?.ttlMs).toBeGreaterThanOrEqual(60_000);
+  });
+
+  it('prevents concurrent over-consumption and fails explicitly when Redis errors or times out', async () => {
+    const sim = createAtomicSimRedis(() => 0);
+    const limiterA = new RedisTokenBucketLimiter(sim);
+    const limiterB = new RedisTokenBucketLimiter(sim);
+
+    const results = await Promise.all([
+      limiterA.consume('rl:conc', { capacity: 2, refillRate: 0.01 }),
+      limiterB.consume('rl:conc', { capacity: 2, refillRate: 0.01 }),
+      limiterA.consume('rl:conc', { capacity: 2, refillRate: 0.01 }),
+      limiterB.consume('rl:conc', { capacity: 2, refillRate: 0.01 }),
+    ]);
+    expect(results.filter((r) => r.allowed)).toHaveLength(2);
+    expect(results.filter((r) => !r.allowed)).toHaveLength(2);
+
+    const broken = new RedisTokenBucketLimiter({
+      async eval() {
+        throw new ServiceUnavailableError('Redis client is unavailable');
+      },
+    });
+    await expect(broken.consume('rl:x', { capacity: 5, refillRate: 1 })).rejects.toThrow(ServiceUnavailableError);
+
+    const slow = new RedisTokenBucketLimiter({
+      async eval() {
+        return await new Promise(() => {});
+      },
+    });
+    await expect(slow.consume('rl:y', { capacity: 5, refillRate: 1, redisTimeoutMs: 25 })).rejects.toThrow(/timed out/i);
   });
 });

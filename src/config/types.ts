@@ -50,9 +50,12 @@ export interface RetryConfig {
 }
 
 export type CacheScope = 'public' | 'tenant' | 'identity';
+export type DistributedBackend = 'local' | 'redis';
 
 export interface CacheConfig {
   enabled: boolean;
+  backend?: DistributedBackend;
+  redisTimeoutMs?: number;
   maxEntries?: number;
   maxTotalBytes?: number;
   maxEntryBytes?: number;
@@ -61,12 +64,21 @@ export interface CacheConfig {
 
 export interface RouteCacheConfig {
   enabled: boolean;
+  backend?: DistributedBackend;
   ttlMs?: number;
   swrEnabled?: boolean;
   staleWhileRevalidateMs?: number;
   scope?: CacheScope;
   varyHeaders?: string[];
   maxEntryBytes?: number;
+}
+
+export interface RedisConfig {
+  enabled: boolean;
+  url?: string;
+  connectTimeoutMs?: number;
+  maxReconnectAttempts?: number;
+  reconnectBaseDelayMs?: number;
 }
 
 export interface ServiceConfig {
@@ -111,6 +123,8 @@ export interface RateLimitConfig {
   capacity: number;
   refillRate: number;
   strategy: RateLimitStrategy;
+  backend?: DistributedBackend;
+  redisTimeoutMs?: number;
 }
 
 export interface TenantPolicyConfig {
@@ -150,6 +164,7 @@ export interface GatewayConfig {
   circuitBreaker?: CircuitBreakerConfig;
   retry?: RetryConfig;
   cache?: CacheConfig;
+  redis?: RedisConfig;
   server: ServerConfig;
   security?: SecurityConfig;
   rateLimit?: RateLimitConfig;

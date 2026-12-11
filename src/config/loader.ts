@@ -5,11 +5,13 @@ import type {
   CacheConfig,
   CacheScope,
   CircuitBreakerConfig,
+  DistributedBackend,
   GatewayConfig,
   HealthCheckConfig,
   LoadBalancingStrategy,
   RateLimitConfig,
   RateLimitStrategy,
+  RedisConfig,
   RetryConfig,
   RouteCacheConfig,
   RouteConfig,
@@ -75,9 +77,12 @@ export function applyEnvOverrides(
     env.GATEWAY_RATE_LIMIT_ENABLED !== undefined ||
     env.GATEWAY_RATE_LIMIT_CAPACITY !== undefined ||
     env.GATEWAY_RATE_LIMIT_REFILL_RATE !== undefined ||
-    env.GATEWAY_RATE_LIMIT_STRATEGY !== undefined
+    env.GATEWAY_RATE_LIMIT_STRATEGY !== undefined ||
+    env.GATEWAY_RATE_LIMIT_BACKEND !== undefined ||
+    env.GATEWAY_RATE_LIMIT_REDIS_TIMEOUT_MS !== undefined
   ) {
     rateLimit = {
+      ...(rateLimit ?? {}),
       enabled: env.GATEWAY_RATE_LIMIT_ENABLED !== undefined
         ? env.GATEWAY_RATE_LIMIT_ENABLED === 'true'
         : (rateLimit?.enabled ?? true),
@@ -88,6 +93,12 @@ export function applyEnvOverrides(
         ? Number(env.GATEWAY_RATE_LIMIT_REFILL_RATE)
         : (rateLimit?.refillRate ?? 10),
       strategy: (env.GATEWAY_RATE_LIMIT_STRATEGY as RateLimitStrategy | undefined) ?? rateLimit?.strategy ?? 'ip',
+      ...((env.GATEWAY_RATE_LIMIT_BACKEND ?? rateLimit?.backend) !== undefined && {
+        backend: (env.GATEWAY_RATE_LIMIT_BACKEND as DistributedBackend | undefined) ?? rateLimit?.backend,
+      }),
+      ...(env.GATEWAY_RATE_LIMIT_REDIS_TIMEOUT_MS !== undefined && {
+        redisTimeoutMs: Number(env.GATEWAY_RATE_LIMIT_REDIS_TIMEOUT_MS),
+      }),
     };
   }
 
@@ -149,6 +160,8 @@ export function applyEnvOverrides(
   let cache = input.cache ? { ...input.cache } : undefined;
   if (
     env.GATEWAY_CACHE_ENABLED !== undefined ||
+    env.GATEWAY_CACHE_BACKEND !== undefined ||
+    env.GATEWAY_CACHE_REDIS_TIMEOUT_MS !== undefined ||
     env.GATEWAY_CACHE_MAX_ENTRIES !== undefined ||
     env.GATEWAY_CACHE_MAX_TOTAL_BYTES !== undefined ||
     env.GATEWAY_CACHE_MAX_ENTRY_BYTES !== undefined ||
@@ -159,6 +172,12 @@ export function applyEnvOverrides(
       enabled: env.GATEWAY_CACHE_ENABLED !== undefined
         ? env.GATEWAY_CACHE_ENABLED === 'true'
         : (cache?.enabled ?? true),
+      ...((env.GATEWAY_CACHE_BACKEND ?? cache?.backend) !== undefined && {
+        backend: (env.GATEWAY_CACHE_BACKEND as DistributedBackend | undefined) ?? cache?.backend,
+      }),
+      ...(env.GATEWAY_CACHE_REDIS_TIMEOUT_MS !== undefined && {
+        redisTimeoutMs: Number(env.GATEWAY_CACHE_REDIS_TIMEOUT_MS),
+      }),
       ...(env.GATEWAY_CACHE_MAX_ENTRIES !== undefined && { maxEntries: Number(env.GATEWAY_CACHE_MAX_ENTRIES) }),
       ...(env.GATEWAY_CACHE_MAX_TOTAL_BYTES !== undefined && { maxTotalBytes: Number(env.GATEWAY_CACHE_MAX_TOTAL_BYTES) }),
       ...(env.GATEWAY_CACHE_MAX_ENTRY_BYTES !== undefined && { maxEntryBytes: Number(env.GATEWAY_CACHE_MAX_ENTRY_BYTES) }),
@@ -166,7 +185,28 @@ export function applyEnvOverrides(
     };
   }
 
-  return { ...input, loadBalancing, ewmaAlpha, healthCheck, circuitBreaker, retry, cache, server, security, rateLimit };
+  let redis = input.redis ? { ...input.redis } : undefined;
+  if (
+    env.REDIS_ENABLED !== undefined ||
+    env.REDIS_URL !== undefined ||
+    env.REDIS_CONNECT_TIMEOUT_MS !== undefined ||
+    env.REDIS_MAX_RECONNECT_ATTEMPTS !== undefined ||
+    env.REDIS_RECONNECT_BASE_DELAY_MS !== undefined
+  ) {
+    const parsedEnabled = env.REDIS_ENABLED !== undefined
+      ? parseEnvBoolean(env.REDIS_ENABLED)
+      : (redis?.enabled ?? false);
+    redis = {
+      ...(redis ?? {}),
+      enabled: parsedEnabled as boolean,
+      ...(env.REDIS_URL !== undefined && { url: env.REDIS_URL }),
+      ...(env.REDIS_CONNECT_TIMEOUT_MS !== undefined && { connectTimeoutMs: Number(env.REDIS_CONNECT_TIMEOUT_MS) }),
+      ...(env.REDIS_MAX_RECONNECT_ATTEMPTS !== undefined && { maxReconnectAttempts: Number(env.REDIS_MAX_RECONNECT_ATTEMPTS) }),
+      ...(env.REDIS_RECONNECT_BASE_DELAY_MS !== undefined && { reconnectBaseDelayMs: Number(env.REDIS_RECONNECT_BASE_DELAY_MS) }),
+    };
+  }
+
+  return { ...input, loadBalancing, ewmaAlpha, healthCheck, circuitBreaker, retry, cache, redis, server, security, rateLimit };
 }
 
 export function validateGatewayConfig(input: GatewayConfigInput): GatewayConfig {
@@ -197,6 +237,7 @@ export function validateGatewayConfig(input: GatewayConfigInput): GatewayConfig 
   if (input.circuitBreaker) validateCircuitBreaker(input.circuitBreaker, 'circuitBreaker');
   if (input.retry) validateRetry(input.retry, 'retry');
   if (input.cache) validateCache(input.cache);
+  if (input.redis) validateRedis(input.redis);
   if (input.defaultTenantMaxConcurrentRequests !== undefined) {
     assertPositiveInt(input.defaultTenantMaxConcurrentRequests, 'defaultTenantMaxConcurrentRequests');
   }
@@ -258,6 +299,7 @@ export function validateGatewayConfig(input: GatewayConfigInput): GatewayConfig 
     circuitBreaker: input.circuitBreaker,
     retry: input.retry,
     cache: input.cache,
+    redis: input.redis,
     server,
     security: input.security,
     rateLimit: input.rateLimit,
@@ -271,6 +313,7 @@ export function validateGatewayConfig(input: GatewayConfigInput): GatewayConfig 
 const VALID_STRATEGIES = new Set<RateLimitStrategy>(['ip', 'apiKey', 'route', 'tenant']);
 const VALID_LB_STRATEGIES = new Set<LoadBalancingStrategy>(['round-robin', 'least-connections']);
 const VALID_CACHE_SCOPES = new Set<CacheScope>(['public', 'tenant', 'identity']);
+const VALID_BACKENDS = new Set<DistributedBackend>(['local', 'redis']);
 const HEADER_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9a-zA-Z]+$/;
 const UNSAFE_VARY_HEADERS = new Set(['authorization', 'x-api-key', 'cookie', 'proxy-authorization']);
 const MAX_CACHE_ENTRIES = 100_000;
@@ -307,6 +350,12 @@ function validateRetry(cfg: RetryConfig, label: string): void {
 
 function validateCache(cfg: CacheConfig): void {
   if (typeof cfg.enabled !== 'boolean') throw new Error('Invalid config: cache.enabled must be a boolean');
+  if (cfg.backend !== undefined && !VALID_BACKENDS.has(cfg.backend)) {
+    throw new Error('Invalid config: cache.backend must be "local" or "redis"');
+  }
+  if (cfg.redisTimeoutMs !== undefined) {
+    assertPositive(cfg.redisTimeoutMs, 'cache.redisTimeoutMs');
+  }
   if (cfg.maxEntries !== undefined) {
     assertPositiveInt(cfg.maxEntries, 'cache.maxEntries');
     if (cfg.maxEntries > MAX_CACHE_ENTRIES) throw new Error(`Invalid config: cache.maxEntries must be <= ${MAX_CACHE_ENTRIES}`);
@@ -330,6 +379,9 @@ function validateRouteCache(route: RouteConfig, globalCache?: CacheConfig): Rout
   const cfg = route.cache!;
   const label = `routes.${route.id}.cache`;
   if (typeof cfg.enabled !== 'boolean') throw new Error(`Invalid config: ${label}.enabled must be a boolean`);
+  if (cfg.backend !== undefined && !VALID_BACKENDS.has(cfg.backend)) {
+    throw new Error(`Invalid config: ${label}.backend must be "local" or "redis"`);
+  }
   if (cfg.ttlMs !== undefined) {
     assertPositive(cfg.ttlMs, `${label}.ttlMs`);
     if (cfg.ttlMs > MAX_CACHE_TTL_MS) throw new Error(`Invalid config: ${label}.ttlMs must be <= ${MAX_CACHE_TTL_MS}`);
@@ -379,6 +431,51 @@ function assertPositiveInt(value: number, label: string): void {
   }
 }
 
+function validateRedis(cfg: RedisConfig): void {
+  if (typeof cfg.enabled !== 'boolean') throw new Error('Invalid config: redis.enabled must be a boolean');
+
+  if (cfg.enabled) {
+    if (!cfg.url || typeof cfg.url !== 'string' || !cfg.url.trim()) {
+      throw new Error('Invalid config: redis.url is required when redis.enabled is true');
+    }
+  }
+
+  if (cfg.url !== undefined && cfg.url !== '') {
+    let parsed: URL;
+    try {
+      parsed = new URL(cfg.url);
+    } catch {
+      throw new Error('Invalid config: redis.url must be a valid URL');
+    }
+    if (parsed.protocol !== 'redis:' && parsed.protocol !== 'rediss:') {
+      throw new Error('Invalid config: redis.url must use redis:// or rediss:// protocol');
+    }
+  }
+
+  if (cfg.connectTimeoutMs !== undefined) {
+    assertPositive(cfg.connectTimeoutMs, 'redis.connectTimeoutMs');
+  }
+  if (
+    cfg.maxReconnectAttempts !== undefined &&
+    (typeof cfg.maxReconnectAttempts !== 'number' || !Number.isInteger(cfg.maxReconnectAttempts) || cfg.maxReconnectAttempts < 0 || cfg.maxReconnectAttempts > 100)
+  ) {
+    throw new Error('Invalid config: redis.maxReconnectAttempts must be an integer between 0 and 100');
+  }
+  if (cfg.reconnectBaseDelayMs !== undefined) {
+    assertPositive(cfg.reconnectBaseDelayMs, 'redis.reconnectBaseDelayMs');
+    if (cfg.reconnectBaseDelayMs > 30_000) {
+      throw new Error('Invalid config: redis.reconnectBaseDelayMs must be <= 30000');
+    }
+  }
+}
+
+function parseEnvBoolean(raw: string): boolean | string {
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === 'true') return true;
+  if (normalized === 'false') return false;
+  return raw;
+}
+
 function validateLoadBalancing(strategy: LoadBalancingStrategy, label: string): void {
   if (!VALID_LB_STRATEGIES.has(strategy)) {
     throw new Error(`Invalid config: ${label} must be "round-robin" or "least-connections"`);
@@ -392,7 +489,13 @@ function validateRateLimit(cfg: RateLimitConfig, label: string): void {
   assertPositive(cfg.capacity, `${label}.capacity`);
   assertPositive(cfg.refillRate, `${label}.refillRate`);
   if (!VALID_STRATEGIES.has(cfg.strategy)) {
-    throw new Error(`Invalid config: ${label}.strategy must be "ip", "apiKey", or "route"`);
+    throw new Error(`Invalid config: ${label}.strategy must be "ip", "apiKey", "route", or "tenant"`);
+  }
+  if (cfg.backend !== undefined && !VALID_BACKENDS.has(cfg.backend)) {
+    throw new Error(`Invalid config: ${label}.backend must be "local" or "redis"`);
+  }
+  if (cfg.redisTimeoutMs !== undefined) {
+    assertPositive(cfg.redisTimeoutMs, `${label}.redisTimeoutMs`);
   }
 }
 

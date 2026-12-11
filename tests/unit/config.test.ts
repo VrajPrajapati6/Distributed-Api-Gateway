@@ -253,4 +253,91 @@ describe('Configuration & Service Registry', () => {
       })
     ).toThrow(/varyHeaders/);
   });
+
+  it('validates Redis configuration and applies REDIS_* environment overrides', () => {
+    const withEnv = validateGatewayConfig(
+      applyEnvOverrides(baseInput, {
+        REDIS_ENABLED: 'true',
+        REDIS_URL: 'redis://localhost:6379',
+        REDIS_CONNECT_TIMEOUT_MS: '2500',
+        REDIS_MAX_RECONNECT_ATTEMPTS: '4',
+        REDIS_RECONNECT_BASE_DELAY_MS: '150',
+      })
+    );
+    expect(withEnv.redis).toEqual({
+      enabled: true,
+      url: 'redis://localhost:6379',
+      connectTimeoutMs: 2500,
+      maxReconnectAttempts: 4,
+      reconnectBaseDelayMs: 150,
+    });
+
+    expect(() =>
+      validateGatewayConfig({ ...baseInput, redis: { enabled: true } })
+    ).toThrow(/redis\.url is required/);
+
+    expect(() =>
+      validateGatewayConfig({ ...baseInput, redis: { enabled: true, url: 'http://localhost:6379' } })
+    ).toThrow(/redis:\/\/ or rediss:\/\//);
+
+    expect(() =>
+      validateGatewayConfig(applyEnvOverrides(baseInput, { REDIS_ENABLED: 'maybe' }))
+    ).toThrow(/redis\.enabled must be a boolean/);
+
+    expect(() =>
+      validateGatewayConfig({ ...baseInput, redis: { enabled: false, maxReconnectAttempts: -1 } })
+    ).toThrow(/maxReconnectAttempts/);
+  });
+
+  it('validates distributed rate-limit and cache backend options and env overrides', () => {
+    const withEnv = validateGatewayConfig(
+      applyEnvOverrides(
+        {
+          ...baseInput,
+          rateLimit: { enabled: true, capacity: 10, refillRate: 2, strategy: 'ip' },
+          routes: [
+            {
+              id: 'users',
+              pathPrefix: '/api/users',
+              service: 'user-service',
+              cache: { enabled: true, scope: 'public', ttlMs: 1000, backend: 'redis' },
+            },
+          ],
+        },
+        {
+          GATEWAY_RATE_LIMIT_BACKEND: 'redis',
+          GATEWAY_RATE_LIMIT_REDIS_TIMEOUT_MS: '750',
+          GATEWAY_CACHE_BACKEND: 'redis',
+          GATEWAY_CACHE_REDIS_TIMEOUT_MS: '850',
+        }
+      )
+    );
+
+    expect(withEnv.rateLimit?.backend).toBe('redis');
+    expect(withEnv.rateLimit?.redisTimeoutMs).toBe(750);
+    expect(withEnv.cache?.backend).toBe('redis');
+    expect(withEnv.cache?.redisTimeoutMs).toBe(850);
+    expect(withEnv.routes[0]!.cache?.backend).toBe('redis');
+
+    expect(() =>
+      validateGatewayConfig({
+        ...baseInput,
+        rateLimit: { enabled: true, capacity: 10, refillRate: 2, strategy: 'ip', backend: 'memcached' as never },
+      })
+    ).toThrow(/backend/);
+
+    expect(() =>
+      validateGatewayConfig({
+        ...baseInput,
+        cache: { enabled: true, backend: 'sqlite' as never },
+      })
+    ).toThrow(/backend/);
+
+    expect(() =>
+      validateGatewayConfig({
+        ...baseInput,
+        rateLimit: { enabled: true, capacity: 10, refillRate: 2, strategy: 'ip', redisTimeoutMs: 0 },
+      })
+    ).toThrow(/redisTimeoutMs/);
+  });
 });

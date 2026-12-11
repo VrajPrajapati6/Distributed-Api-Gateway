@@ -23,7 +23,10 @@ import {
   buildCacheKey,
   isCacheableRequest,
   isCacheableResponse,
+  type CacheInsertInput,
+  type CacheLookupResult,
   type CachedResponse,
+  type RedisResponseCache,
   type ResponseCache,
 } from '../traffic/responseCache.js';
 import {
@@ -35,7 +38,13 @@ import {
 } from '../traffic/retry.js';
 import type { SingleFlightCoordinator } from '../traffic/singleFlight.js';
 import type { TenantConcurrencyLimiter } from '../traffic/tenantLimiter.js';
-import { buildRateLimitKey, type TokenBucketLimiter } from '../traffic/tokenBucket.js';
+import {
+  buildRateLimitKey,
+  buildRedisRateLimitKey,
+  type RateLimitDecision,
+  type RedisTokenBucketLimiter,
+  type TokenBucketLimiter,
+} from '../traffic/tokenBucket.js';
 import type { Logger } from '../utils/logger.js';
 
 /** Sets correlation headers early so even short-circuited/error responses include them. */
@@ -194,17 +203,22 @@ export function authMiddleware(getConfig: () => GatewayConfig): Middleware {
   };
 }
 
-/** Applies Token Bucket rate limiting using route, tenant, or global policy before forwarding. */
-export function rateLimitMiddleware(getConfig: () => GatewayConfig, limiter: TokenBucketLimiter): Middleware {
+/** Applies Token Bucket rate limiting (local or Redis-backed) before caching and forwarding. */
+export function rateLimitMiddleware(
+  getConfig: () => GatewayConfig,
+  limiter: TokenBucketLimiter,
+  redisLimiter?: RedisTokenBucketLimiter
+): Middleware {
   return {
     name: 'rateLimit',
     async handle(ctx, next) {
+      const cfg = getConfig();
       const routePolicy = ctx.route?.config.rateLimit;
       const tenantId = ctx.identity?.tenantId;
-      const tenantPolicy = tenantId ? getConfig().tenants?.[tenantId]?.rateLimit : undefined;
+      const tenantPolicy = tenantId ? cfg.tenants?.[tenantId]?.rateLimit : undefined;
       const policy = routePolicy
         ? (routePolicy.enabled && routePolicy.strategy === 'tenant' && tenantPolicy ? tenantPolicy : routePolicy)
-        : (tenantPolicy ?? getConfig().rateLimit);
+        : (tenantPolicy ?? cfg.rateLimit);
 
       if (!policy?.enabled) {
         await next();
@@ -212,8 +226,19 @@ export function rateLimitMiddleware(getConfig: () => GatewayConfig, limiter: Tok
       }
 
       const scopePrefix = routePolicy ? `route:${ctx.route!.config.id}` : 'global';
-      const key = buildRateLimitKey(ctx, policy.strategy, scopePrefix);
-      const decision = limiter.consume(key, policy);
+      const backend = policy.backend ?? cfg.rateLimit?.backend ?? 'local';
+
+      let decision: RateLimitDecision;
+      if (backend === 'redis') {
+        if (!redisLimiter) {
+          throw new ServiceUnavailableError('Distributed rate limiter is not configured');
+        }
+        const redisKey = buildRedisRateLimitKey(ctx, policy.strategy, scopePrefix);
+        decision = await redisLimiter.consume(redisKey, policy, cfg.rateLimit?.redisTimeoutMs);
+      } else {
+        const key = buildRateLimitKey(ctx, policy.strategy, scopePrefix);
+        decision = limiter.consume(key, policy);
+      }
 
       if (!ctx.res.headersSent) {
         ctx.res.setHeader('RateLimit-Limit', String(decision.limit));
@@ -223,6 +248,7 @@ export function rateLimitMiddleware(getConfig: () => GatewayConfig, limiter: Tok
       if (!decision.allowed) {
         throw new TooManyRequestsError(decision.retryAfterSeconds, 'Rate limit exceeded', {
           strategy: policy.strategy,
+          backend,
           routeId: ctx.route?.config.id,
           tenantId,
         });
@@ -345,14 +371,22 @@ export interface UpstreamExecutionDeps {
   circuitBreaker?: CircuitBreaker;
 }
 
-/** Coordinates LRU response caching, single-flight miss coalescing, and background SWR refreshes. */
+export interface CacheStoreBackend {
+  readonly maxTotalBytes: number;
+  readonly maxEntryBytes: number;
+  get(key: string): CacheLookupResult | Promise<CacheLookupResult>;
+  set(key: string, input: CacheInsertInput): boolean | Promise<boolean>;
+}
+
+/** Coordinates local or Redis response caching, single-flight miss coalescing, and background SWR refreshes. */
 export function responseCacheMiddleware(
   deps: UpstreamExecutionDeps & {
     cache: ResponseCache;
+    redisCache?: RedisResponseCache;
     singleFlight: SingleFlightCoordinator;
   }
 ): Middleware {
-  const { cache, singleFlight, getConfig, selector } = deps;
+  const { cache, redisCache, singleFlight, getConfig, selector } = deps;
 
   return {
     name: 'responseCache',
@@ -370,7 +404,15 @@ export function responseCacheMiddleware(
         return;
       }
 
-      const initial = cache.get(cacheKey);
+      const backend = routeCfg.backend ?? cfg.cache?.backend ?? 'local';
+      const store: CacheStoreBackend | undefined = backend === 'redis' ? redisCache : cache;
+      if (!store) {
+        if (!ctx.res.headersSent) ctx.res.setHeader('X-Cache', 'BYPASS');
+        await next();
+        return;
+      }
+
+      const initial = await store.get(cacheKey);
       if (initial.status === 'fresh') {
         writeCachedResponse(ctx, initial.entry, 'HIT');
         return;
@@ -378,7 +420,13 @@ export function responseCacheMiddleware(
 
       if (initial.status === 'stale') {
         writeCachedResponse(ctx, initial.entry, 'STALE');
-        scheduleBackgroundRefresh(ctx, deps, cache, singleFlight, cacheKey, cfg.cache, routeCfg);
+        scheduleBackgroundRefresh(ctx, deps, store, singleFlight, cacheKey, cfg.cache, routeCfg);
+        return;
+      }
+
+      if (initial.bypassCache) {
+        if (!ctx.res.headersSent) ctx.res.setHeader('X-Cache', 'BYPASS');
+        await next();
         return;
       }
 
@@ -395,7 +443,7 @@ export function responseCacheMiddleware(
 
         const flight = singleFlight.acquireOrWait(cacheKey, ctx.abortController.signal, getRemainingTimeoutMs);
         if (flight.isLeader) {
-          ctx.responseCapture = createCaptureSink(cache, cacheKey, cfg.cache, routeCfg);
+          ctx.responseCapture = createCaptureSink(store, cacheKey, cfg.cache, routeCfg);
           if (!ctx.res.headersSent) ctx.res.setHeader('X-Cache', 'MISS');
           try {
             await next();
@@ -407,14 +455,19 @@ export function responseCacheMiddleware(
         }
 
         await flight.wait();
-        const afterWait = cache.get(cacheKey);
+        const afterWait = await store.get(cacheKey);
         if (afterWait.status === 'fresh') {
           writeCachedResponse(ctx, afterWait.entry, 'HIT');
           return;
         }
         if (afterWait.status === 'stale') {
           writeCachedResponse(ctx, afterWait.entry, 'STALE');
-          scheduleBackgroundRefresh(ctx, deps, cache, singleFlight, cacheKey, cfg.cache, routeCfg);
+          scheduleBackgroundRefresh(ctx, deps, store, singleFlight, cacheKey, cfg.cache, routeCfg);
+          return;
+        }
+        if (afterWait.bypassCache) {
+          if (!ctx.res.headersSent) ctx.res.setHeader('X-Cache', 'BYPASS');
+          await next();
           return;
         }
       }
@@ -533,35 +586,35 @@ export async function executeUpstreamAttempts(
 }
 
 function createCaptureSink(
-  cache: ResponseCache,
+  store: CacheStoreBackend,
   cacheKey: string,
   globalCfg: CacheConfig | undefined,
   routeCfg: RouteCacheConfig
 ): ResponseCaptureSink {
-  const maxBytes = Math.min(cache.maxEntryBytes, routeCfg.maxEntryBytes ?? cache.maxEntryBytes, cache.maxTotalBytes);
+  const maxBytes = Math.min(store.maxEntryBytes, routeCfg.maxEntryBytes ?? store.maxEntryBytes, store.maxTotalBytes);
   const ttlMs = routeCfg.ttlMs ?? globalCfg?.defaultTtlMs ?? 10_000;
   const staleWhileRevalidateMs = routeCfg.swrEnabled ? routeCfg.staleWhileRevalidateMs : undefined;
 
   return {
     maxBytes,
     shouldCapture: (statusCode, headers) => isCacheableResponse(statusCode, headers, routeCfg.varyHeaders),
-    onComplete: (captured) => {
-      cache.set(cacheKey, {
+    onComplete: (captured) => Promise.resolve(
+      store.set(cacheKey, {
         statusCode: captured.statusCode,
         headers: captured.headers,
         body: captured.body,
         ttlMs,
         staleWhileRevalidateMs,
         maxEntryBytes: routeCfg.maxEntryBytes,
-      });
-    },
+      })
+    ).then(() => undefined),
   };
 }
 
 function scheduleBackgroundRefresh(
   ctx: RequestContext,
   deps: UpstreamExecutionDeps,
-  cache: ResponseCache,
+  store: CacheStoreBackend,
   singleFlight: SingleFlightCoordinator,
   cacheKey: string,
   globalCfg: CacheConfig | undefined,
@@ -614,7 +667,7 @@ function scheduleBackgroundRefresh(
       route: snapshot.route,
       upstreamPath: snapshot.upstreamPath,
       identity: snapshot.identity,
-      responseCapture: createCaptureSink(cache, cacheKey, globalCfg, routeCfg),
+      responseCapture: createCaptureSink(store, cacheKey, globalCfg, routeCfg),
       shortCircuited: false,
       state: new Map<string, unknown>(),
       elapsedMs: () => Number(process.hrtime.bigint() - startNs) / 1_000_000,

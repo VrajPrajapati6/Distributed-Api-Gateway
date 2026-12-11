@@ -1,7 +1,10 @@
+import { createHash } from 'node:crypto';
 import type { IncomingHttpHeaders } from 'node:http';
 import type { CacheConfig, RouteCacheConfig } from '../config/types.js';
 import type { RequestContext } from '../core/context.js';
+import { withRedisTimeout, type RedisClientManager } from '../infra/redis.js';
 import { copyEndToEndHeaders } from '../proxy/headers.js';
+import type { Logger } from '../utils/logger.js';
 
 export interface CachedResponse {
   readonly statusCode: number;
@@ -14,7 +17,7 @@ export interface CachedResponse {
 }
 
 export type CacheLookupResult =
-  | { status: 'miss' }
+  | { status: 'miss'; bypassCache?: boolean }
   | { status: 'fresh'; entry: CachedResponse }
   | { status: 'stale'; entry: CachedResponse };
 
@@ -173,6 +176,140 @@ export class ResponseCache {
 
     node.prev = null;
     node.next = null;
+  }
+}
+
+export function buildRedisResponseCacheKey(cacheKey: string): string {
+  return `rc:${createHash('sha256').update(cacheKey).digest('hex')}`;
+}
+
+interface SerializedCachedResponse {
+  statusCode: number;
+  headers: Record<string, string | string[]>;
+  bodyBase64: string;
+  createdAtEpochMs: number;
+  freshUntilEpochMs: number;
+  staleUntilEpochMs: number;
+  byteSize: number;
+}
+
+const DEFAULT_REDIS_CACHE_TIMEOUT_MS = 1_000;
+
+/** Shared Redis-backed response cache preserving TTL, SWR deadlines, size bounds, and isolation. */
+export class RedisResponseCache {
+  constructor(
+    private readonly redis: Pick<RedisClientManager, 'get' | 'set' | 'delete'>,
+    private readonly logger?: Logger,
+    private readonly getLimits: () => Pick<CacheConfig, 'maxTotalBytes' | 'maxEntryBytes' | 'redisTimeoutMs'> | undefined = () => undefined,
+    private readonly nowEpochMs: () => number = () => Date.now()
+  ) {}
+
+  get maxTotalBytes(): number {
+    return this.getLimits()?.maxTotalBytes ?? DEFAULT_MAX_TOTAL_BYTES;
+  }
+
+  get maxEntryBytes(): number {
+    return this.getLimits()?.maxEntryBytes ?? DEFAULT_MAX_ENTRY_BYTES;
+  }
+
+  async get(key: string): Promise<CacheLookupResult> {
+    const timeoutMs = this.getLimits()?.redisTimeoutMs ?? DEFAULT_REDIS_CACHE_TIMEOUT_MS;
+    const redisKey = buildRedisResponseCacheKey(key);
+
+    let raw: string | null;
+    try {
+      raw = await withRedisTimeout(this.redis.get(redisKey), timeoutMs, 'Redis cache lookup timed out');
+    } catch (err) {
+      this.logger?.warn('Redis cache lookup unavailable, bypassing cache to upstream', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return { status: 'miss', bypassCache: true };
+    }
+
+    if (!raw) return { status: 'miss' };
+
+    let parsed: SerializedCachedResponse;
+    try {
+      parsed = JSON.parse(raw) as SerializedCachedResponse;
+      if (
+        typeof parsed.statusCode !== 'number' ||
+        typeof parsed.bodyBase64 !== 'string' ||
+        typeof parsed.freshUntilEpochMs !== 'number' ||
+        typeof parsed.staleUntilEpochMs !== 'number' ||
+        !parsed.headers
+      ) {
+        return { status: 'miss' };
+      }
+    } catch {
+      return { status: 'miss' };
+    }
+
+    const nowMs = this.nowEpochMs();
+    if (nowMs >= parsed.staleUntilEpochMs) {
+      return { status: 'miss' };
+    }
+
+    const body = Buffer.from(parsed.bodyBase64, 'base64');
+    const entry: CachedResponse = {
+      statusCode: parsed.statusCode,
+      headers: parsed.headers,
+      body,
+      createdAtMs: parsed.createdAtEpochMs,
+      freshUntilMs: parsed.freshUntilEpochMs,
+      staleUntilMs: parsed.staleUntilEpochMs,
+      byteSize: body.byteLength,
+    };
+
+    return nowMs < parsed.freshUntilEpochMs
+      ? { status: 'fresh', entry }
+      : { status: 'stale', entry };
+  }
+
+  async set(key: string, input: CacheInsertInput): Promise<boolean> {
+    const byteSize = input.body.byteLength;
+    const maxEntry = Math.min(this.maxEntryBytes, input.maxEntryBytes ?? this.maxEntryBytes);
+    if (byteSize > maxEntry || byteSize > this.maxTotalBytes || input.ttlMs <= 0) return false;
+
+    const createdAtEpochMs = this.nowEpochMs();
+    const freshUntilEpochMs = createdAtEpochMs + input.ttlMs;
+    const swrMs = input.staleWhileRevalidateMs && input.staleWhileRevalidateMs > 0 ? input.staleWhileRevalidateMs : 0;
+    const staleUntilEpochMs = freshUntilEpochMs + swrMs;
+    const ttlSeconds = Math.max(1, Math.ceil((input.ttlMs + swrMs) / 1_000));
+
+    const payload: SerializedCachedResponse = {
+      statusCode: input.statusCode,
+      headers: filterCacheableHeaders(input.headers),
+      bodyBase64: input.body.toString('base64'),
+      createdAtEpochMs,
+      freshUntilEpochMs,
+      staleUntilEpochMs,
+      byteSize,
+    };
+
+    const timeoutMs = this.getLimits()?.redisTimeoutMs ?? DEFAULT_REDIS_CACHE_TIMEOUT_MS;
+    try {
+      await withRedisTimeout(
+        this.redis.set(buildRedisResponseCacheKey(key), JSON.stringify(payload), ttlSeconds),
+        timeoutMs,
+        'Redis cache write timed out'
+      );
+      return true;
+    } catch (err) {
+      this.logger?.warn('Redis cache write failed; response streamed without shared caching', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return false;
+    }
+  }
+
+  async delete(key: string): Promise<boolean> {
+    const timeoutMs = this.getLimits()?.redisTimeoutMs ?? DEFAULT_REDIS_CACHE_TIMEOUT_MS;
+    const deleted = await withRedisTimeout(
+      this.redis.delete(buildRedisResponseCacheKey(key)),
+      timeoutMs,
+      'Redis cache invalidation timed out'
+    );
+    return deleted > 0;
   }
 }
 
