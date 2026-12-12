@@ -159,7 +159,10 @@ export class RedisTokenBucketLimiter {
       );
     } catch (err) {
       if (err instanceof ServiceUnavailableError) throw err;
-      throw new ServiceUnavailableError('Distributed rate limit check failed', { key: redisKey }, err);
+      throw new ServiceUnavailableError('Distributed rate limit check failed', {
+        key: redisKey,
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
 
     if (!Array.isArray(reply) || reply.length < 3) {
