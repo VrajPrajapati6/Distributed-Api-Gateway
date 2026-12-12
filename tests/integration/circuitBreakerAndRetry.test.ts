@@ -56,7 +56,7 @@ describe('Circuit Breaker & Retry Mechanism Integration', () => {
       server: { host: '127.0.0.1', port: 0, logLevel: 'silent', maxConcurrentRequests: 10 },
       loadBalancing: 'round-robin',
       healthCheck: { enabled: true, path: '/health', intervalMs: 30, timeoutMs: 100, failureThreshold: 3, recoveryThreshold: 1 },
-      circuitBreaker: { enabled: true, failureThreshold: 2, cooldownMs: 140, halfOpenMaxProbes: 1 },
+      circuitBreaker: { enabled: true, failureThreshold: 2, cooldownMs: 300, halfOpenMaxProbes: 1 },
       retry: { enabled: false },
       services: {
         api: {
@@ -106,7 +106,7 @@ describe('Circuit Breaker & Retry Mechanism Integration', () => {
 
     // Recover A after cooldown -> HALF_OPEN probe closes circuit
     aStatus = 200;
-    await new Promise((r) => setTimeout(r, 90)); // total > 140ms cooldown
+    await new Promise((r) => setTimeout(r, 260)); // total > 300ms cooldown
     const ids = new Set<string>();
     for (let i = 0; i < 3; i++) {
       const body = (await (await fetch(url)).json()) as { instance: string };

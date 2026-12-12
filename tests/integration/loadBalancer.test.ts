@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { sendJson, startLightweightService, type RunningService } from '../../services/shared/createServiceServer.js';
 import { validateGatewayConfig } from '../../src/config/loader.js';
 import { GatewayServer } from '../../src/core/server.js';
@@ -125,17 +125,17 @@ describe('Load Balancing Engine Integration', () => {
     const addr = await gateway.start();
     const base = `http://${addr.host}:${addr.port}`;
 
+    const slowA = fetch(`${base}/api/work?delayMs=350`);
     try {
-      // Hold A busy with a slow request while sending 2 quick requests -> must route to B & C, not A.
-      const slowA = fetch(`${base}/api/work?delayMs=180`);
-      await new Promise((r) => setTimeout(r, 25));
-
+      // Wait reliably until A has accepted slowA before sending quick requests to B & C.
       const instances = gateway.registry.getService('workers')!.instances;
-      expect(instances[0]!.activeConnections).toBe(1);
+      await vi.waitFor(() => {
+        expect(instances[0]!.activeConnections).toBe(1);
+      }, { timeout: 1_000, interval: 10 });
 
       const [r2, r3] = await Promise.all([
-        fetch(`${base}/api/work?delayMs=80`),
-        fetch(`${base}/api/work?delayMs=80`),
+        fetch(`${base}/api/work?delayMs=40`),
+        fetch(`${base}/api/work?delayMs=40`),
       ]);
       const [b2, b3] = (await Promise.all([r2.json(), r3.json()])) as Array<{ instanceId: string }>;
       expect([b2.instanceId, b3.instanceId].sort()).toEqual(['B', 'C']);
@@ -152,6 +152,7 @@ describe('Load Balancing Engine Integration', () => {
       }
       expect(rrIds).toEqual(['A', 'B', 'C']);
     } finally {
+      await Promise.allSettled([slowA]);
       await gateway.stop();
     }
   });
@@ -205,7 +206,8 @@ describe('Load Balancing Engine Integration', () => {
 
       // 4. Mid-stream backend termination
       try {
-        await fetch(`${base}/api/broken-stream`);
+        const brokenRes = await fetch(`${base}/api/broken-stream`);
+        await brokenRes.text();
       } catch {
         // Expected stream termination error on client
       }
