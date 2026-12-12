@@ -1,4 +1,77 @@
+import { createHash, randomUUID } from 'node:crypto';
 import { ClientAbortedError, GatewayTimeoutError } from '../core/errors.js';
+import { withRedisTimeout, type RedisClientManager } from '../infra/redis.js';
+
+export const ACQUIRE_LOCK_LUA = `
+if redis.call('SET', KEYS[1], ARGV[1], 'NX', 'PX', tonumber(ARGV[2])) then
+  return 1
+end
+return 0
+`.trim();
+
+export const RELEASE_LOCK_LUA = `
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+end
+return 0
+`.trim();
+
+export function buildDistributedLockKey(cacheKey: string): string {
+  return `sf:${createHash('sha256').update(cacheKey).digest('hex')}`;
+}
+
+/** Coordinates cross-instance cache misses and refreshes with bounded, ownership-checked Redis locks. */
+export class DistributedLock {
+  constructor(
+    private readonly redis: Pick<RedisClientManager, 'eval'>,
+    private readonly commandTimeoutMs = 1_000
+  ) {}
+
+  async tryAcquire(cacheKey: string, ttlMs: number): Promise<string | null> {
+    const token = randomUUID();
+    const lockKey = buildDistributedLockKey(cacheKey);
+    const reply = await withRedisTimeout(
+      this.redis.eval(ACQUIRE_LOCK_LUA, [lockKey], [token, ttlMs]),
+      this.commandTimeoutMs,
+      'Distributed coordination lock acquire timed out'
+    );
+    return Number(reply) === 1 ? token : null;
+  }
+
+  async release(cacheKey: string, token: string): Promise<boolean> {
+    const lockKey = buildDistributedLockKey(cacheKey);
+    try {
+      const reply = await withRedisTimeout(
+        this.redis.eval(RELEASE_LOCK_LUA, [lockKey], [token]),
+        this.commandTimeoutMs,
+        'Distributed coordination lock release timed out'
+      );
+      return Number(reply) === 1;
+    } catch {
+      return false;
+    }
+  }
+}
+
+export function sleepWithAbort(delayMs: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) {
+    return Promise.reject(toAbortError(signal.reason));
+  }
+  if (delayMs <= 0) return Promise.resolve();
+
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(toAbortError(signal.reason));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, delayMs);
+    timer.unref?.();
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
 
 interface InFlightEntry {
   readonly promise: Promise<void>;

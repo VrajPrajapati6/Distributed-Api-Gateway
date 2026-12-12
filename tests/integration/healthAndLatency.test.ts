@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { validateGatewayConfig } from '../../src/config/loader.js';
 import { GatewayServer } from '../../src/core/server.js';
 
@@ -67,9 +67,9 @@ describe('Active Health Checks & EWMA Latency Routing Integration', () => {
     try {
       // Flip B unhealthy -> wait for 2+ health-check intervals -> all traffic routes to A
       bHealthy = false;
-      await new Promise((r) => setTimeout(r, 150));
-
-      expect(gateway.registry.getService('api')!.instances[1]!.healthy).toBe(false);
+      await vi.waitFor(() => {
+        expect(gateway.registry.getService('api')!.instances[1]!.healthy).toBe(false);
+      }, { timeout: 1_000, interval: 15 });
       for (let i = 0; i < 4; i++) {
         const body = (await (await fetch(url)).json()) as { id: string };
         expect(body.id).toBe('A');
@@ -77,9 +77,9 @@ describe('Active Health Checks & EWMA Latency Routing Integration', () => {
 
       // Restore B -> wait for 2+ recovery checks -> traffic resumes to both A and B
       bHealthy = true;
-      await new Promise((r) => setTimeout(r, 150));
-
-      expect(gateway.registry.getService('api')!.instances[1]!.healthy).toBe(true);
+      await vi.waitFor(() => {
+        expect(gateway.registry.getService('api')!.instances[1]!.healthy).toBe(true);
+      }, { timeout: 1_000, interval: 15 });
       const ids = new Set<string>();
       for (let i = 0; i < 4; i++) {
         ids.add(((await (await fetch(url)).json()) as { id: string }).id);

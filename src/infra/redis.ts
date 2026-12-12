@@ -22,6 +22,7 @@ export interface RedisRawClient {
   connect(): Promise<unknown>;
   close(): Promise<void>;
   destroy(): void;
+  duplicate?(): RedisRawClient;
   on(event: string, listener: (...args: unknown[]) => void): this;
   get(key: string): Promise<string | null>;
   set(key: string, value: string, options?: { expiration?: { type: 'EX'; value: number } }): Promise<unknown>;
@@ -31,7 +32,12 @@ export interface RedisRawClient {
   ttl(key: string): Promise<number>;
   ping(): Promise<string>;
   eval(script: string, options?: { keys?: string[]; arguments?: string[] }): Promise<unknown>;
+  publish?(channel: string, message: string): Promise<number>;
+  subscribe?(channel: string, listener: (message: string, channel: string) => void): Promise<void>;
+  unsubscribe?(channel?: string): Promise<void>;
 }
+
+export type PubSubMessageHandler = (message: string, channel: string) => void;
 
 export type RedisClientFactory = (options: RedisClientOptions) => RedisRawClient;
 
@@ -46,6 +52,9 @@ const MAX_RECONNECT_DELAY_MS = 2_000;
  */
 export class RedisClientManager {
   private client: RedisRawClient | null = null;
+  private subscriber: RedisRawClient | null = null;
+  private readonly subscriptions = new Map<string, Set<PubSubMessageHandler>>();
+  private readonly subscribedChannels = new Set<string>();
   private state: RedisConnectionState = 'disabled';
   private lastError: string | undefined;
   private closing = false;
@@ -120,6 +129,9 @@ export class RedisClientManager {
       this.state = 'connected';
       this.lastError = undefined;
       this.logger.info('Redis connected', { status: this.state });
+      if (this.subscriptions.size > 0) {
+        await this.ensureSubscriberConnected();
+      }
       return true;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -142,25 +154,27 @@ export class RedisClientManager {
 
   async disconnect(): Promise<void> {
     this.closing = true;
+    const subscriber = this.subscriber;
     const client = this.client;
+    this.subscriber = null;
     this.client = null;
+    this.subscribedChannels.clear();
 
-    if (client?.isOpen) {
+    if (subscriber?.isOpen && subscriber.unsubscribe) {
       try {
         await Promise.race([
-          client.close(),
-          new Promise<void>((resolve) => setTimeout(resolve, 1_000).unref?.()),
+          subscriber.unsubscribe(),
+          new Promise<void>((resolve) => setTimeout(resolve, 500).unref?.()),
         ]);
-      } catch (err) {
-        this.logger.warn('Graceful Redis close failed, destroying socket', {
-          error: err instanceof Error ? err.message : String(err),
-        });
-      } finally {
-        if (client.isOpen) {
-          client.destroy();
-        }
+      } catch {
+        // Proceed to close subscriber socket cleanly on shutdown.
       }
     }
+
+    await Promise.all([
+      closeRawClient(subscriber, this.logger),
+      closeRawClient(client, this.logger),
+    ]);
 
     this.state = this.getConfig()?.enabled ? 'disconnected' : 'disabled';
   }
@@ -233,6 +247,129 @@ export class RedisClientManager {
     return reply as T;
   }
 
+  async publish(channel: string, message: string): Promise<number> {
+    const client = this.requireReadyClient();
+    if (!client.publish) {
+      throw new ServiceUnavailableError('Redis client does not support Pub/Sub publish');
+    }
+    return client.publish(channel, message);
+  }
+
+  async subscribe(channel: string, handler: PubSubMessageHandler): Promise<void> {
+    let handlers = this.subscriptions.get(channel);
+    if (!handlers) {
+      handlers = new Set<PubSubMessageHandler>();
+      this.subscriptions.set(channel, handlers);
+    }
+    handlers.add(handler);
+
+    if (!this.getConfig()?.enabled || this.closing || !this.client?.isReady) {
+      return;
+    }
+    await this.ensureSubscriberConnected();
+  }
+
+  private async ensureSubscriberConnected(): Promise<void> {
+    const cfg = this.getConfig();
+    if (!cfg?.enabled || this.closing || this.subscriptions.size === 0) return;
+
+    if (!this.subscriber) {
+      const maxAttempts = cfg.maxReconnectAttempts ?? DEFAULT_MAX_RECONNECT_ATTEMPTS;
+      const baseDelayMs = cfg.reconnectBaseDelayMs ?? DEFAULT_RECONNECT_BASE_DELAY_MS;
+      const connectTimeout = cfg.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
+
+      const sub = this.client?.duplicate
+        ? this.client.duplicate()
+        : this.factory({
+            url: cfg.url,
+            socket: {
+              connectTimeout,
+              reconnectStrategy: (retries) => {
+                if (this.closing || retries >= maxAttempts) return false;
+                return Math.min(MAX_RECONNECT_DELAY_MS, baseDelayMs * (2 ** retries));
+              },
+            },
+          });
+
+      sub.on('error', (err) => {
+        if (this.subscriber !== sub) return;
+        this.logger.warn('Redis Pub/Sub subscriber error', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+      sub.on('reconnecting', () => {
+        if (this.subscriber !== sub || this.closing) return;
+        this.subscribedChannels.clear();
+        this.logger.warn('Redis Pub/Sub subscriber reconnecting');
+      });
+      sub.on('ready', () => {
+        if (this.subscriber !== sub || this.closing) return;
+        void this.syncSubscriptions(sub);
+      });
+      sub.on('end', () => {
+        if (this.subscriber !== sub) return;
+        this.subscribedChannels.clear();
+      });
+
+      this.subscriber = sub;
+      try {
+        await sub.connect();
+      } catch (err) {
+        this.logger.warn('Failed to connect Redis Pub/Sub subscriber', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+        if (sub.isOpen) {
+          try {
+            sub.destroy();
+          } catch {
+            // Ignore cleanup failure when subscriber fails to connect.
+          }
+        }
+        if (this.subscriber === sub) {
+          this.subscriber = null;
+        }
+        return;
+      }
+    }
+
+    if (this.subscriber?.isReady) {
+      await this.syncSubscriptions(this.subscriber);
+    }
+  }
+
+  private async syncSubscriptions(sub: RedisRawClient): Promise<void> {
+    if (!sub.subscribe || !sub.isReady || this.closing) return;
+
+    for (const channel of this.subscriptions.keys()) {
+      if (this.subscribedChannels.has(channel)) continue;
+      this.subscribedChannels.add(channel);
+      try {
+        await sub.subscribe(channel, this.dispatchPubSubMessage);
+      } catch (err) {
+        this.subscribedChannels.delete(channel);
+        this.logger.warn('Failed to subscribe to Redis channel', {
+          channel,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  }
+
+  private readonly dispatchPubSubMessage: PubSubMessageHandler = (message, incomingChannel) => {
+    const listeners = this.subscriptions.get(incomingChannel);
+    if (!listeners) return;
+    for (const listener of listeners) {
+      try {
+        listener(message, incomingChannel);
+      } catch (err) {
+        this.logger.warn('Pub/Sub listener error', {
+          channel: incomingChannel,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  };
+
   private requireReadyClient(): RedisRawClient {
     const cfg = this.getConfig();
     if (!cfg?.enabled) {
@@ -275,6 +412,24 @@ export class RedisClientManager {
         this.logger.warn('Redis connection closed');
       }
     });
+  }
+}
+
+async function closeRawClient(client: RedisRawClient | null, logger: Logger): Promise<void> {
+  if (!client?.isOpen) return;
+  try {
+    await Promise.race([
+      client.close(),
+      new Promise<void>((resolve) => setTimeout(resolve, 1_000).unref?.()),
+    ]);
+  } catch (err) {
+    logger.warn('Graceful Redis close failed, destroying socket', {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  } finally {
+    if (client.isOpen) {
+      client.destroy();
+    }
   }
 }
 

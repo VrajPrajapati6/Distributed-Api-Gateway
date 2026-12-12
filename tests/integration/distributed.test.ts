@@ -2,15 +2,20 @@ import { EventEmitter } from 'node:events';
 import net from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import { sendJson, startLightweightService, type RunningService } from '../../services/shared/createServiceServer.js';
-import { validateGatewayConfig } from '../../src/config/loader.js';
-import { GatewayServer } from '../../src/core/server.js';
+import { validateGatewayConfig, type GatewayConfigInput } from '../../src/config/loader.js';
+import { CONFIG_RELOAD_CHANNEL, GatewayServer } from '../../src/core/server.js';
 import { RedisClientManager, type RedisRawClient } from '../../src/infra/redis.js';
+import { CACHE_INVALIDATION_CHANNEL, buildCacheKey } from '../../src/traffic/responseCache.js';
+import { ACQUIRE_LOCK_LUA, RELEASE_LOCK_LUA } from '../../src/traffic/singleFlight.js';
 import { TOKEN_BUCKET_LUA } from '../../src/traffic/tokenBucket.js';
 import { StructuredLogger } from '../../src/utils/logger.js';
 
 interface SharedStore {
   kv: Map<string, { value: string; expiresAtMs?: number }>;
   buckets: Map<string, { tokens: number; lastRefillMs: number; expiresAtMs?: number }>;
+  locks: Map<string, { token: string; expiresAtMs: number }>;
+  pubSub: Map<string, Set<(msg: string, ch: string) => void>>;
+  published: Array<{ channel: string; message: string }>;
   available: boolean;
   nowMs: () => number;
 }
@@ -37,6 +42,64 @@ function createSharedSimRedis(store: SharedStore): RedisRawClient & EventEmitter
       client.isReady = false;
       emitter.emit('end');
     },
+    duplicate() {
+      const subEmitter = new EventEmitter();
+      const localListeners = new Map<string, (msg: string, ch: string) => void>();
+      const sub = Object.assign(subEmitter, {
+        isOpen: false,
+        isReady: false,
+        async connect() {
+          if (!store.available) throw new Error('ECONNREFUSED');
+          sub.isOpen = true;
+          sub.isReady = true;
+          subEmitter.emit('ready');
+          return sub;
+        },
+        async subscribe(channel: string, listener: (msg: string, ch: string) => void) {
+          let set = store.pubSub.get(channel);
+          if (!set) {
+            set = new Set();
+            store.pubSub.set(channel, set);
+          }
+          set.add(listener);
+          localListeners.set(channel, listener);
+        },
+        async unsubscribe() {
+          for (const [ch, fn] of localListeners) {
+            store.pubSub.get(ch)?.delete(fn);
+          }
+          localListeners.clear();
+        },
+        async close() {
+          await sub.unsubscribe();
+          sub.isOpen = false;
+          sub.isReady = false;
+          subEmitter.emit('end');
+        },
+        destroy() {
+          sub.isOpen = false;
+          sub.isReady = false;
+          subEmitter.emit('end');
+        },
+        async get() { return null; },
+        async set() { return 'OK'; },
+        async del() { return 0; },
+        async exists() { return 0; },
+        async expire() { return 0; },
+        async ttl() { return -2; },
+        async ping() { return 'PONG'; },
+        async eval() { return 0; },
+      });
+      return sub as unknown as RedisRawClient;
+    },
+    async publish(channel: string, message: string) {
+      if (!store.available) throw new Error('REDIS_DOWN');
+      store.published.push({ channel, message });
+      const listeners = store.pubSub.get(channel);
+      if (!listeners) return 0;
+      for (const fn of listeners) fn(message, channel);
+      return listeners.size;
+    },
     async get(key: string) {
       if (!store.available) throw new Error('REDIS_DOWN');
       const item = store.kv.get(key);
@@ -60,12 +123,12 @@ function createSharedSimRedis(store: SharedStore): RedisRawClient & EventEmitter
       if (!store.available) throw new Error('REDIS_DOWN');
       const list = Array.isArray(keys) ? keys : [keys];
       let removed = 0;
-      for (const k of list) if (store.kv.delete(k) || store.buckets.delete(k)) removed += 1;
+      for (const k of list) if (store.kv.delete(k) || store.buckets.delete(k) || store.locks.delete(k)) removed += 1;
       return removed;
     },
     async exists(keys: string | string[]) {
       const list = Array.isArray(keys) ? keys : [keys];
-      return list.filter((k) => store.kv.has(k) || store.buckets.has(k)).length;
+      return list.filter((k) => store.kv.has(k) || store.buckets.has(k) || store.locks.has(k)).length;
     },
     async expire() { return 1; },
     async ttl() { return -1; },
@@ -75,12 +138,29 @@ function createSharedSimRedis(store: SharedStore): RedisRawClient & EventEmitter
     },
     async eval(script: string, opts?: { keys?: string[]; arguments?: string[] }) {
       if (!store.available) throw new Error('REDIS_DOWN');
-      expect(script).toBe(TOKEN_BUCKET_LUA);
       const key = opts?.keys?.[0] ?? '';
+      const now = store.nowMs();
+
+      if (script === ACQUIRE_LOCK_LUA) {
+        const existing = store.locks.get(key);
+        if (existing && now < existing.expiresAtMs) return 0;
+        store.locks.set(key, { token: String(opts?.arguments?.[0]), expiresAtMs: now + Number(opts?.arguments?.[1]) });
+        return 1;
+      }
+
+      if (script === RELEASE_LOCK_LUA) {
+        const existing = store.locks.get(key);
+        if (existing && existing.token === String(opts?.arguments?.[0])) {
+          store.locks.delete(key);
+          return 1;
+        }
+        return 0;
+      }
+
+      expect(script).toBe(TOKEN_BUCKET_LUA);
       const capacity = Number(opts?.arguments?.[0]);
       const refillRate = Number(opts?.arguments?.[1]);
       const ttlMs = Number(opts?.arguments?.[2]);
-      const now = store.nowMs();
       const prev = store.buckets.get(key);
       const active = prev && (prev.expiresAtMs === undefined || now < prev.expiresAtMs) ? prev : undefined;
       let tokens = active
@@ -146,7 +226,15 @@ describe('Distributed Rate Limiting & Response Caching Multi-Instance Integratio
     });
 
     let clock = 10_000;
-    const sharedStore: SharedStore = { kv: new Map(), buckets: new Map(), available: true, nowMs: () => clock };
+    const sharedStore: SharedStore = {
+      kv: new Map(),
+      buckets: new Map(),
+      locks: new Map(),
+      pubSub: new Map(),
+      published: [],
+      available: true,
+      nowMs: () => clock,
+    };
 
     const makeConfig = () => validateGatewayConfig({
       server: { host: '127.0.0.1', port: 0, logLevel: 'silent' },
@@ -222,7 +310,15 @@ describe('Distributed Rate Limiting & Response Caching Multi-Instance Integratio
       sendJson(res, 200, { call: calls, tenant: req.headers['x-tenant-id'] ?? 'public' });
     });
 
-    const sharedStore: SharedStore = { kv: new Map(), buckets: new Map(), available: true, nowMs: () => clock };
+    const sharedStore: SharedStore = {
+      kv: new Map(),
+      buckets: new Map(),
+      locks: new Map(),
+      pubSub: new Map(),
+      published: [],
+      available: true,
+      nowMs: () => clock,
+    };
 
     const makeConfig = () => validateGatewayConfig({
       server: { host: '127.0.0.1', port: 0, logLevel: 'silent' },
@@ -372,5 +468,220 @@ describe('Distributed Rate Limiting & Response Caching Multi-Instance Integratio
 
     const r4 = await fetch(`${baseB}/live/data`);
     expect(r4.status).toBe(429);
+  });
+
+  it('coordinates cache misses/SWR across Gateway A & B with DistributedLock, handles lock expiry & cancellation', async () => {
+    let calls = 0;
+    let delayMs = 70;
+    const svc = await startBackend(async (_req, res) => {
+      calls += 1;
+      await new Promise((r) => setTimeout(r, delayMs));
+      sendJson(res, 200, { call: calls });
+    });
+
+    const sharedStore: SharedStore = {
+      kv: new Map(),
+      buckets: new Map(),
+      locks: new Map(),
+      pubSub: new Map(),
+      published: [],
+      available: true,
+      nowMs: () => Date.now(),
+    };
+
+    const makeConfig = (lockTtlMs = 2_000, waitTimeoutMs = 1_500) => validateGatewayConfig({
+      server: { host: '127.0.0.1', port: 0, logLevel: 'silent' },
+      redis: { enabled: true, url: 'redis://localhost:6379' },
+      cache: { enabled: true, backend: 'redis', redisTimeoutMs: 500 },
+      coordination: { enabled: true, lockTtlMs, waitTimeoutMs, retryIntervalMs: 15 },
+      services: { api: { name: 'api', instances: [{ id: '1', url: svc.baseUrl }] } },
+      routes: [
+        {
+          id: 'coord-route',
+          pathPrefix: '/coord',
+          service: 'api',
+          stripPrefix: '/coord',
+          cache: { enabled: true, ttlMs: 120, swrEnabled: true, staleWhileRevalidateMs: 300, scope: 'public' },
+        },
+      ],
+    });
+
+    const cfgA = makeConfig();
+    const cfgB = makeConfig();
+    const logger = new StructuredLogger('silent');
+    const gwA = new GatewayServer({ config: cfgA, redis: new RedisClientManager(() => cfgA.redis, logger, () => createSharedSimRedis(sharedStore)) });
+    const gwB = new GatewayServer({ config: cfgB, redis: new RedisClientManager(() => cfgB.redis, logger, () => createSharedSimRedis(sharedStore)) });
+    stoppers.push(() => gwA.stop(), () => gwB.stop());
+
+    const [addrA, addrB] = await Promise.all([gwA.start(), gwB.start()]);
+    const baseA = `http://${addrA.host}:${addrA.port}`;
+    const baseB = `http://${addrB.host}:${addrB.port}`;
+
+    // 1. Concurrent misses on Gateway A and Gateway B -> ONLY 1 backend call; other waits & gets HIT!
+    const followerAc = new AbortController();
+    setTimeout(() => followerAc.abort(), 15);
+    const [resA, resB, abortedB] = await Promise.allSettled([
+      fetch(`${baseA}/coord/item`),
+      fetch(`${baseB}/coord/item`),
+      fetch(`${baseB}/coord/item`, { signal: followerAc.signal }),
+    ]);
+
+    expect(resA.status).toBe('fulfilled');
+    expect(resB.status).toBe('fulfilled');
+    expect(abortedB.status).toBe('rejected');
+    expect(calls).toBe(1);
+    if (resA.status === 'fulfilled' && resB.status === 'fulfilled') {
+      expect(await resA.value.json()).toEqual({ call: 1 });
+      expect(await resB.value.json()).toEqual({ call: 1 });
+      const statuses = [resA.value.headers.get('x-cache'), resB.value.headers.get('x-cache')].sort();
+      expect(statuses).toEqual(['HIT', 'MISS']);
+    }
+
+    // 2. Concurrent stale-while-revalidate hits on A & B trigger at most 1 distributed background refresh!
+    await new Promise((r) => setTimeout(r, 150));
+    delayMs = 50;
+    const [staleA, staleB] = await Promise.all([
+      fetch(`${baseA}/coord/item`),
+      fetch(`${baseB}/coord/item`),
+    ]);
+    expect(staleA.headers.get('x-cache')).toBe('STALE');
+    expect(staleB.headers.get('x-cache')).toBe('STALE');
+    await new Promise((r) => setTimeout(r, 90));
+    expect(calls).toBe(2);
+
+    // 3. Expired lock recovery: if leader holds lock past lockTtlMs without populating cache, follower takes over cleanly
+    gwA.reloadConfig(makeConfig(50, 500), { broadcast: false });
+    gwB.reloadConfig(makeConfig(50, 500), { broadcast: false });
+    await gwA.invalidateCache(buildCacheKey({
+      route: { config: cfgA.routes[0]!, upstreamPath: '/item', params: {} },
+      upstreamPath: '/item',
+      method: 'GET',
+      req: { headers: {} },
+    } as never, cfgA.routes[0]!.cache!)!);
+
+    sharedStore.locks.set(`sf:${'x'}`, { token: 'unused', expiresAtMs: Date.now() + 1 });
+    delayMs = 10;
+    // Pre-insert an expiring lock for /item2 to simulate a crashed leader whose TTL expires after 40ms
+    const key2 = buildCacheKey({
+      route: { config: cfgA.routes[0]!, upstreamPath: '/item2', params: {} },
+      upstreamPath: '/item2',
+      method: 'GET',
+      req: { headers: {} },
+    } as never, cfgA.routes[0]!.cache!)!;
+    const { buildDistributedLockKey } = await import('../../src/traffic/singleFlight.js');
+    sharedStore.locks.set(buildDistributedLockKey(key2), { token: 'crashed-leader', expiresAtMs: Date.now() + 45 });
+
+    const recovered = await fetch(`${baseB}/coord/item2`);
+    expect(recovered.status).toBe(200);
+    expect(recovered.headers.get('x-cache')).toBe('MISS');
+    expect(calls).toBe(3);
+
+    // 4. Redis outage during coordination degrades safely to upstream fetch without stalling
+    sharedStore.available = false;
+    const degraded = await fetch(`${baseA}/coord/item3`);
+    expect(degraded.status).toBe(200);
+    expect(degraded.headers.get('x-cache')).toBe('BYPASS');
+  });
+
+  it('propagates cache invalidation and config reloads via Redis Pub/Sub without loops or corrupted invalid configs', async () => {
+    const svc = await startBackend((req, res) => sendJson(res, 200, { path: req.url }));
+    const sharedStore: SharedStore = {
+      kv: new Map(),
+      buckets: new Map(),
+      locks: new Map(),
+      pubSub: new Map(),
+      published: [],
+      available: true,
+      nowMs: () => Date.now(),
+    };
+
+    let authoritativeConfig: GatewayConfigInput = {
+      version: '1.0.0',
+      server: { host: '127.0.0.1', port: 0, logLevel: 'silent' },
+      redis: { enabled: true, url: 'redis://localhost:6379' },
+      cache: { enabled: true, backend: 'local', maxEntries: 50, maxTotalBytes: 65536, maxEntryBytes: 4096 },
+      services: { api: { name: 'api', instances: [{ id: '1', url: svc.baseUrl }] } },
+      routes: [
+        {
+          id: 'v1',
+          pathPrefix: '/v1',
+          service: 'api',
+          stripPrefix: '/v1',
+          cache: { enabled: true, ttlMs: 5000, scope: 'public' },
+        },
+      ],
+    };
+
+    const logger = new StructuredLogger('silent');
+    const cfgA = validateGatewayConfig(authoritativeConfig);
+    const cfgB = validateGatewayConfig(authoritativeConfig);
+    const gwA = new GatewayServer({
+      config: cfgA,
+      configLoader: async () => authoritativeConfig,
+      redis: new RedisClientManager(() => cfgA.redis, logger, () => createSharedSimRedis(sharedStore)),
+    });
+    const gwB = new GatewayServer({
+      config: cfgB,
+      configLoader: async () => authoritativeConfig,
+      redis: new RedisClientManager(() => cfgB.redis, logger, () => createSharedSimRedis(sharedStore)),
+    });
+    stoppers.push(() => gwA.stop(), () => gwB.stop());
+
+    const [addrA, addrB] = await Promise.all([gwA.start(), gwB.start()]);
+    const baseB = `http://${addrB.host}:${addrB.port}`;
+
+    // 1. Distributed cache invalidation clears Gateway B's local cache and ignores malformed payloads
+    const cacheKey = JSON.stringify(['GET', 'api', 'v1', '/ping', 'public', []]);
+    gwB.responseCache.set(cacheKey, { statusCode: 200, headers: {}, body: Buffer.from('cached'), ttlMs: 5000 });
+    expect(gwB.responseCache.get(cacheKey).status).toBe('fresh');
+
+    await gwA.invalidateCache(cacheKey);
+    expect(gwB.responseCache.get(cacheKey).status).toBe('miss');
+    expect(sharedStore.published.filter((p) => p.channel === CACHE_INVALIDATION_CHANNEL)).toHaveLength(1);
+
+    // Malformed Pub/Sub message is ignored cleanly without throwing
+    for (const fn of sharedStore.pubSub.get(CACHE_INVALIDATION_CHANNEL) ?? []) fn('{not-json', CACHE_INVALIDATION_CHANNEL);
+    for (const fn of sharedStore.pubSub.get(CONFIG_RELOAD_CHANNEL) ?? []) fn('{"type":"bad"}', CONFIG_RELOAD_CHANNEL);
+
+    // 2. Successful config reload on A synchronizes B automatically without re-broadcasting (no loops!)
+    authoritativeConfig = {
+      ...authoritativeConfig,
+      version: '2.0.0',
+      routes: [
+        ...authoritativeConfig.routes!,
+        { id: 'v2', pathPrefix: '/v2', service: 'api', stripPrefix: '/v2' },
+      ],
+    };
+    await gwA.reloadFromSource();
+    await new Promise((r) => setTimeout(r, 20));
+
+    expect(gwB.config.version).toBe('2.0.0');
+    expect((await fetch(`${baseB}/v2/hello`)).status).toBe(200);
+    const configBroadcasts = sharedStore.published.filter((p) => p.channel === CONFIG_RELOAD_CHANNEL);
+    expect(configBroadcasts).toHaveLength(1);
+    expect(configBroadcasts[0]!.message).not.toContain('secret');
+
+    // Duplicate notification with identical configHash causes zero duplicate reloads
+    const latestMsg = configBroadcasts[0]!.message;
+    for (const fn of sharedStore.pubSub.get(CONFIG_RELOAD_CHANNEL) ?? []) fn(latestMsg, CONFIG_RELOAD_CHANNEL);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(sharedStore.published.filter((p) => p.channel === CONFIG_RELOAD_CHANNEL)).toHaveLength(1);
+
+    // 3. Invalid authoritative config leaves existing v2.0.0 running safely on A & B
+    const validBackup = authoritativeConfig;
+    authoritativeConfig = { ...validBackup, routes: [{ id: 'bad', pathPrefix: '/bad', service: 'missing-svc' }] };
+    await expect(gwA.reloadFromSource()).rejects.toThrow(/unknown service/);
+    for (const fn of sharedStore.pubSub.get(CONFIG_RELOAD_CHANNEL) ?? []) {
+      fn(JSON.stringify({ type: 'config_reload', originId: 'other', version: '3.0.0', configHash: 'different' }), CONFIG_RELOAD_CHANNEL);
+    }
+    await new Promise((r) => setTimeout(r, 20));
+    expect(gwB.config.version).toBe('2.0.0');
+    expect((await fetch(`http://${addrA.host}:${addrA.port}/v2/hello`)).status).toBe(200);
+
+    // 4. Local reload still succeeds when Redis is unavailable
+    sharedStore.available = false;
+    authoritativeConfig = { ...validBackup, version: '2.1.0' };
+    await gwA.reloadFromSource();
+    expect(gwA.config.version).toBe('2.1.0');
   });
 });

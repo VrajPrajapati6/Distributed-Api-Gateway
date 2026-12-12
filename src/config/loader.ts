@@ -5,6 +5,7 @@ import type {
   CacheConfig,
   CacheScope,
   CircuitBreakerConfig,
+  CoordinationConfig,
   DistributedBackend,
   GatewayConfig,
   HealthCheckConfig,
@@ -206,7 +207,26 @@ export function applyEnvOverrides(
     };
   }
 
-  return { ...input, loadBalancing, ewmaAlpha, healthCheck, circuitBreaker, retry, cache, redis, server, security, rateLimit };
+  let coordination = input.coordination ? { ...input.coordination } : undefined;
+  if (
+    env.GATEWAY_COORDINATION_ENABLED !== undefined ||
+    env.GATEWAY_COORDINATION_LOCK_TTL_MS !== undefined ||
+    env.GATEWAY_COORDINATION_WAIT_TIMEOUT_MS !== undefined ||
+    env.GATEWAY_COORDINATION_RETRY_INTERVAL_MS !== undefined
+  ) {
+    const parsedEnabled = env.GATEWAY_COORDINATION_ENABLED !== undefined
+      ? parseEnvBoolean(env.GATEWAY_COORDINATION_ENABLED)
+      : (coordination?.enabled ?? true);
+    coordination = {
+      ...(coordination ?? {}),
+      enabled: parsedEnabled as boolean,
+      ...(env.GATEWAY_COORDINATION_LOCK_TTL_MS !== undefined && { lockTtlMs: Number(env.GATEWAY_COORDINATION_LOCK_TTL_MS) }),
+      ...(env.GATEWAY_COORDINATION_WAIT_TIMEOUT_MS !== undefined && { waitTimeoutMs: Number(env.GATEWAY_COORDINATION_WAIT_TIMEOUT_MS) }),
+      ...(env.GATEWAY_COORDINATION_RETRY_INTERVAL_MS !== undefined && { retryIntervalMs: Number(env.GATEWAY_COORDINATION_RETRY_INTERVAL_MS) }),
+    };
+  }
+
+  return { ...input, loadBalancing, ewmaAlpha, healthCheck, circuitBreaker, retry, cache, redis, coordination, server, security, rateLimit };
 }
 
 export function validateGatewayConfig(input: GatewayConfigInput): GatewayConfig {
@@ -238,6 +258,7 @@ export function validateGatewayConfig(input: GatewayConfigInput): GatewayConfig 
   if (input.retry) validateRetry(input.retry, 'retry');
   if (input.cache) validateCache(input.cache);
   if (input.redis) validateRedis(input.redis);
+  if (input.coordination) validateCoordination(input.coordination);
   if (input.defaultTenantMaxConcurrentRequests !== undefined) {
     assertPositiveInt(input.defaultTenantMaxConcurrentRequests, 'defaultTenantMaxConcurrentRequests');
   }
@@ -300,6 +321,7 @@ export function validateGatewayConfig(input: GatewayConfigInput): GatewayConfig 
     retry: input.retry,
     cache: input.cache,
     redis: input.redis,
+    coordination: input.coordination,
     server,
     security: input.security,
     rateLimit: input.rateLimit,
@@ -466,6 +488,25 @@ function validateRedis(cfg: RedisConfig): void {
     if (cfg.reconnectBaseDelayMs > 30_000) {
       throw new Error('Invalid config: redis.reconnectBaseDelayMs must be <= 30000');
     }
+  }
+}
+
+function validateCoordination(cfg: CoordinationConfig): void {
+  if (typeof cfg.enabled !== 'boolean') throw new Error('Invalid config: coordination.enabled must be a boolean');
+  if (cfg.lockTtlMs !== undefined) {
+    assertPositiveInt(cfg.lockTtlMs, 'coordination.lockTtlMs');
+    if (cfg.lockTtlMs > 120_000) throw new Error('Invalid config: coordination.lockTtlMs must be <= 120000');
+  }
+  if (cfg.waitTimeoutMs !== undefined) {
+    assertPositiveInt(cfg.waitTimeoutMs, 'coordination.waitTimeoutMs');
+    if (cfg.waitTimeoutMs > 60_000) throw new Error('Invalid config: coordination.waitTimeoutMs must be <= 60000');
+  }
+  if (cfg.retryIntervalMs !== undefined) {
+    assertPositiveInt(cfg.retryIntervalMs, 'coordination.retryIntervalMs');
+    if (cfg.retryIntervalMs > 5_000) throw new Error('Invalid config: coordination.retryIntervalMs must be <= 5000');
+  }
+  if (cfg.retryIntervalMs !== undefined && cfg.waitTimeoutMs !== undefined && cfg.retryIntervalMs > cfg.waitTimeoutMs) {
+    throw new Error('Invalid config: coordination.retryIntervalMs must be <= coordination.waitTimeoutMs');
   }
 }
 

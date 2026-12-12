@@ -9,7 +9,10 @@ async function main(): Promise<void> {
   const configPath = process.env.GATEWAY_CONFIG ?? defaultConfigPath;
 
   const config = await loadGatewayConfigFromFile(configPath);
-  const gateway = new GatewayServer({ config });
+  const gateway = new GatewayServer({
+    config,
+    configLoader: () => loadGatewayConfigFromFile(configPath),
+  });
 
   await gateway.start();
 

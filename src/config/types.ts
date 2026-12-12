@@ -81,6 +81,13 @@ export interface RedisConfig {
   reconnectBaseDelayMs?: number;
 }
 
+export interface CoordinationConfig {
+  enabled: boolean;
+  lockTtlMs?: number;
+  waitTimeoutMs?: number;
+  retryIntervalMs?: number;
+}
+
 export interface ServiceConfig {
   name: string;
   instances: UpstreamInstanceConfig[];
@@ -165,6 +172,7 @@ export interface GatewayConfig {
   retry?: RetryConfig;
   cache?: CacheConfig;
   redis?: RedisConfig;
+  coordination?: CoordinationConfig;
   server: ServerConfig;
   security?: SecurityConfig;
   rateLimit?: RateLimitConfig;

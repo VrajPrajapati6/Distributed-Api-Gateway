@@ -179,6 +179,36 @@ export class ResponseCache {
   }
 }
 
+export const CACHE_INVALIDATION_CHANNEL = 'api-infra:cache:invalidate';
+
+export interface CacheInvalidationMessage {
+  readonly type: 'cache_invalidate';
+  readonly originId: string;
+  readonly cacheKey: string;
+}
+
+export function parseCacheInvalidationMessage(raw: string): CacheInvalidationMessage | null {
+  try {
+    const parsed = JSON.parse(raw) as Partial<CacheInvalidationMessage> | null;
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      parsed.type !== 'cache_invalidate' ||
+      typeof parsed.originId !== 'string' ||
+      parsed.originId.length === 0 ||
+      parsed.originId.length > 128 ||
+      typeof parsed.cacheKey !== 'string' ||
+      parsed.cacheKey.length === 0 ||
+      parsed.cacheKey.length > 4096
+    ) {
+      return null;
+    }
+    return { type: 'cache_invalidate', originId: parsed.originId, cacheKey: parsed.cacheKey };
+  } catch {
+    return null;
+  }
+}
+
 export function buildRedisResponseCacheKey(cacheKey: string): string {
   return `rc:${createHash('sha256').update(cacheKey).digest('hex')}`;
 }

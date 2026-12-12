@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { validateGatewayConfig, type GatewayConfigInput } from '../config/loader.js';
@@ -25,15 +26,23 @@ import { AdmissionController } from '../traffic/admissionController.js';
 import { CircuitBreaker } from '../traffic/circuitBreaker.js';
 import { HealthChecker } from '../traffic/healthChecker.js';
 import { LoadBalancer } from '../traffic/loadBalancer.js';
-import { RedisResponseCache, ResponseCache } from '../traffic/responseCache.js';
-import { SingleFlightCoordinator } from '../traffic/singleFlight.js';
+import {
+  CACHE_INVALIDATION_CHANNEL,
+  parseCacheInvalidationMessage,
+  RedisResponseCache,
+  ResponseCache,
+} from '../traffic/responseCache.js';
+import { DistributedLock, SingleFlightCoordinator } from '../traffic/singleFlight.js';
 import { TenantConcurrencyLimiter } from '../traffic/tenantLimiter.js';
 import { RedisTokenBucketLimiter, TokenBucketLimiter } from '../traffic/tokenBucket.js';
 import { RedisClientManager } from '../infra/redis.js';
 import { StructuredLogger, type Logger } from '../utils/logger.js';
 
+export const CONFIG_RELOAD_CHANNEL = 'api-infra:config:reload';
+
 export interface GatewayServerOptions {
   config: GatewayConfig;
+  configLoader?: () => Promise<GatewayConfigInput>;
   logger?: Logger;
   registry?: StaticServiceRegistry;
   circuitBreaker?: CircuitBreaker;
@@ -48,12 +57,18 @@ export interface GatewayServerOptions {
   responseCache?: ResponseCache;
   redisCache?: RedisResponseCache;
   singleFlight?: SingleFlightCoordinator;
+  distributedLock?: DistributedLock;
   redis?: RedisClientManager;
   routeStageMiddlewares?: MiddlewareInput[];
 }
 
 export class GatewayServer {
+  readonly instanceId = randomUUID();
   private activeConfig: GatewayConfig;
+  private lastAppliedConfigHash: string;
+  private readonly configLoader?: () => Promise<GatewayConfigInput>;
+  private pendingRemoteReload: Promise<void> | null = null;
+  private pubSubRegistered = false;
   readonly logger: Logger;
   readonly registry: StaticServiceRegistry;
   readonly circuitBreaker: CircuitBreaker;
@@ -69,6 +84,7 @@ export class GatewayServer {
   readonly responseCache: ResponseCache;
   readonly redisCache: RedisResponseCache;
   readonly singleFlight: SingleFlightCoordinator;
+  readonly distributedLock: DistributedLock;
   readonly redis: RedisClientManager;
   readonly pipeline: PipelineEngine;
 
@@ -79,6 +95,8 @@ export class GatewayServer {
 
   constructor(options: GatewayServerOptions) {
     this.activeConfig = options.config;
+    this.lastAppliedConfigHash = computeConfigHash(this.activeConfig);
+    this.configLoader = options.configLoader;
     this.logger = options.logger ?? new StructuredLogger(this.activeConfig.server.logLevel, { component: 'api-gateway' });
     const getConfig = () => this.activeConfig;
 
@@ -104,6 +122,7 @@ export class GatewayServer {
     this.redis = options.redis ?? new RedisClientManager(() => this.activeConfig.redis, this.logger);
     this.redisRateLimiter = options.redisRateLimiter ?? new RedisTokenBucketLimiter(this.redis);
     this.redisCache = options.redisCache ?? new RedisResponseCache(this.redis, this.logger, () => this.activeConfig.cache);
+    this.distributedLock = options.distributedLock ?? new DistributedLock(this.redis);
 
     this.pipeline = new PipelineEngine()
       .use(requestContextMiddleware())
@@ -147,6 +166,8 @@ export class GatewayServer {
         cache: this.responseCache,
         redisCache: this.redisCache,
         singleFlight: this.singleFlight,
+        distributedLock: this.distributedLock,
+        logger: this.logger,
         transport: this.transport,
         selector: this.loadBalancer,
         getConfig,
@@ -179,17 +200,39 @@ export class GatewayServer {
     return this.activeConfig;
   }
 
-  /** Invalidates a cached entry across local and (when enabled) shared Redis cache storage. */
+  /** Invalidates a cached entry across local and shared Redis cache storage and notifies peer gateways. */
   async invalidateCache(cacheKey: string): Promise<boolean> {
     const localRemoved = this.responseCache.delete(cacheKey);
     const redisEnabled = this.activeConfig.cache?.backend === 'redis' || this.redis.getStatus().connected;
     if (!redisEnabled) return localRemoved;
+
     const redisRemoved = await this.redisCache.delete(cacheKey);
+    if (this.redis.getStatus().connected) {
+      const payload = JSON.stringify({
+        type: 'cache_invalidate',
+        originId: this.instanceId,
+        cacheKey,
+      });
+      await this.redis.publish(CACHE_INVALIDATION_CHANNEL, payload).catch((err) => {
+        this.logger.warn('Failed to publish cache invalidation notification', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+    }
     return localRemoved || redisRemoved;
   }
 
+  /** Reloads configuration from the authoritative configLoader when configured. */
+  async reloadFromSource(options?: { broadcast?: boolean }): Promise<GatewayConfig> {
+    if (!this.configLoader) {
+      throw new Error('Cannot reload configuration: no authoritative configLoader is configured');
+    }
+    const nextInput = await this.configLoader();
+    return this.reloadConfig(nextInput, options);
+  }
+
   /** Atomically validates and swaps routes, services, and security settings at runtime. */
-  reloadConfig(nextInput: GatewayConfigInput): GatewayConfig {
+  reloadConfig(nextInput: GatewayConfigInput, options?: { broadcast?: boolean }): GatewayConfig {
     const validated = validateGatewayConfig(nextInput);
     const prevRedis = JSON.stringify(this.activeConfig.redis ?? null);
     this.router.replaceRoutes(validated.routes);
@@ -198,15 +241,30 @@ export class GatewayServer {
     this.responseCache.clear();
     this.loadBalancer.reset();
     this.activeConfig = validated;
+    const configHash = computeConfigHash(validated);
+    this.lastAppliedConfigHash = configHash;
     this.applyServerTimeouts(validated);
     if (this.running) {
       this.healthChecker.start();
       if (prevRedis !== JSON.stringify(validated.redis ?? null)) {
         void this.redis.disconnect().then(() => this.redis.connect());
+      } else if (options?.broadcast !== false && this.redis.getStatus().connected) {
+        const payload = JSON.stringify({
+          type: 'config_reload',
+          originId: this.instanceId,
+          version: validated.version ?? '1.0.0',
+          configHash,
+        });
+        void this.redis.publish(CONFIG_RELOAD_CHANNEL, payload).catch((err) => {
+          this.logger.warn('Failed to publish config reload notification', {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
       }
     }
     this.logger.info('Gateway configuration reloaded', {
       version: validated.version,
+      configHash,
       routeCount: validated.routes.length,
       serviceCount: Object.keys(validated.services).length,
     });
@@ -214,6 +272,7 @@ export class GatewayServer {
   }
 
   async start(): Promise<{ host: string; port: number }> {
+    await this.registerPubSubListeners();
     await this.redis.connect();
     return new Promise((resolve, reject) => {
       this.server.once('error', reject);
@@ -253,6 +312,55 @@ export class GatewayServer {
     await closed;
   }
 
+  private async registerPubSubListeners(): Promise<void> {
+    if (this.pubSubRegistered) return;
+    this.pubSubRegistered = true;
+
+    await this.redis.subscribe(CACHE_INVALIDATION_CHANNEL, (raw) => {
+      const msg = parseCacheInvalidationMessage(raw);
+      if (!msg) {
+        this.logger.warn('Ignoring malformed cache invalidation message');
+        return;
+      }
+      if (msg.originId === this.instanceId) return;
+      this.responseCache.delete(msg.cacheKey);
+    });
+
+    await this.redis.subscribe(CONFIG_RELOAD_CHANNEL, (raw) => {
+      const msg = parseConfigReloadMessage(raw);
+      if (!msg) {
+        this.logger.warn('Ignoring malformed config reload message');
+        return;
+      }
+      if (msg.originId === this.instanceId || msg.configHash === this.lastAppliedConfigHash) {
+        return;
+      }
+      void this.applyRemoteConfigReload(msg.configHash);
+    });
+  }
+
+  private async applyRemoteConfigReload(expectedHash: string): Promise<void> {
+    if (!this.configLoader) {
+      this.logger.warn('Cannot apply remote config reload: no authoritative configLoader configured');
+      return;
+    }
+
+    const previous = this.pendingRemoteReload ?? Promise.resolve();
+    const run = previous.then(async () => {
+      if (this.shuttingDown || expectedHash === this.lastAppliedConfigHash) return;
+      try {
+        const candidate = await this.configLoader!();
+        this.reloadConfig(candidate, { broadcast: false });
+      } catch (err) {
+        this.logger.error('Rejected remote configuration reload', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    });
+    this.pendingRemoteReload = run;
+    await run;
+  }
+
   private applyServerTimeouts(cfg: GatewayConfig): void {
     this.server.keepAliveTimeout = cfg.server.keepAliveTimeoutMs;
     this.server.headersTimeout = cfg.server.headersTimeoutMs;
@@ -279,4 +387,58 @@ export class GatewayServer {
       }
     }
   }
+}
+
+interface ConfigReloadMessage {
+  readonly type: 'config_reload';
+  readonly originId: string;
+  readonly version: string;
+  readonly configHash: string;
+}
+
+function parseConfigReloadMessage(raw: string): ConfigReloadMessage | null {
+  try {
+    const parsed = JSON.parse(raw) as Partial<ConfigReloadMessage> | null;
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      parsed.type !== 'config_reload' ||
+      typeof parsed.originId !== 'string' ||
+      parsed.originId.length === 0 ||
+      parsed.originId.length > 128 ||
+      typeof parsed.version !== 'string' ||
+      typeof parsed.configHash !== 'string' ||
+      parsed.configHash.length === 0 ||
+      parsed.configHash.length > 128
+    ) {
+      return null;
+    }
+    return {
+      type: 'config_reload',
+      originId: parsed.originId,
+      version: parsed.version,
+      configHash: parsed.configHash,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function computeConfigHash(cfg: GatewayConfig): string {
+  const shared = {
+    version: cfg.version,
+    loadBalancing: cfg.loadBalancing,
+    ewmaAlpha: cfg.ewmaAlpha,
+    healthCheck: cfg.healthCheck,
+    circuitBreaker: cfg.circuitBreaker,
+    retry: cfg.retry,
+    cache: cfg.cache,
+    coordination: cfg.coordination,
+    rateLimit: cfg.rateLimit,
+    defaultTenantMaxConcurrentRequests: cfg.defaultTenantMaxConcurrentRequests,
+    tenants: cfg.tenants,
+    services: cfg.services,
+    routes: cfg.routes,
+  };
+  return createHash('sha256').update(JSON.stringify(shared)).digest('hex');
 }

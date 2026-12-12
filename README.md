@@ -1,4 +1,4 @@
-# API Infrastructure — Gateway Core, Traffic Management & Distributed Infrastructure (Sections 1–4.3)
+# API Infrastructure — Gateway Core, Traffic Management & Distributed Infrastructure (Sections 1–4)
 
 A centralized, modular **API Gateway and HTTP/1.1 Reverse Proxy** built from first principles using **Node.js (`node:http`, `node:https`, `node:crypto`)** and **strict TypeScript** with the official **`redis`** client for Section 4 distributed state infrastructure.
 
@@ -22,10 +22,10 @@ Part 1 establishes the **Gateway Core Engine** across seven foundational enginee
 7. **Concurrency, Timeouts & Resource Management** — Non-blocking asynchronous I/O, backpressure via `stream.pipe`, `AbortController` disconnect/timeout propagation, connection timeouts (`connectTimeoutMs`), isolated per-request error boundaries, and graceful connection draining on shutdown.
 
 ### Scope & Limitations (Intentional Boundaries)
-Section 1 (Gateway Core Engine), Section 2 (Intelligent Traffic Management, Parts 1–5), Section 3 (Performance & Reliability Engine: Circuit Breaker, Retry Mechanism, Response Caching, and Stampede Protection), and **Section 4 Parts 1–3 (Redis Infrastructure + Docker, Distributed Rate Limiting, Distributed Response Caching)** are complete. Later-phase features remain deferred:
+Section 1 (Gateway Core Engine), Section 2 (Intelligent Traffic Management, Parts 1–5), Section 3 (Performance & Reliability Engine: Circuit Breaker, Retry Mechanism, Response Caching, Stampede Protection), and **Section 4 (Distributed Infrastructure, Parts 1–4: Redis State, Distributed Rate Limiting, Distributed Caching, Distributed Single-Flight, Pub/Sub Cache Invalidation, and Config Synchronization)** are complete. Only Section 5 remains deferred:
 - No Sliding Window / Fixed Window / Leaky Bucket / GCRA rate limiters, Weighted/P2C/Consistent-Hashing load balancers, or Deficit Round Robin / WFQ scheduling.
-- No distributed Single-Flight, distributed locks, cross-instance SWR deduplication, Redis Pub/Sub invalidation, PostgreSQL config management, or Redis Cluster/Sentinel (Section 4, Part 4).
-- No Prometheus/Grafana/OpenTelemetry exporters or gateway containerization/Kubernetes deployment (Section 5).
+- No Redis Cluster/Sentinel, Kubernetes, or database-backed config platforms.
+- No Prometheus/Grafana/OpenTelemetry observability exporters or multi-container gateway deployment (Section 5).
 
 ---
 
@@ -614,9 +614,27 @@ Process-local `ResponseCache` instances cannot share cached responses across rep
 ### Fresh, Stale (SWR), Invalidation & Failure Behavior
 - **Fresh (`HIT`):** Reconstructed from Redis in stage 10 (`responseCacheMiddleware`), after auth (`7`), rate limiting (`8`), and tenant concurrency (`9`), skipping `serviceAdmission`, `LoadBalancer`, `EWMA`, `CircuitBreaker`, and `Retry`.
 - **Stale (`STALE`):** Served immediately within `[freshUntilEpochMs, staleUntilEpochMs)` while `SingleFlightCoordinator` triggers a per-process background refresh (`executeUpstreamAttempts(..., { skipDownstreamResponse: true })`) that writes updated data to Redis on success without extending `staleUntilEpochMs` on failure.
-- **Invalidation (`gateway.invalidateCache(cacheKey)`):** Deletes from both `responseCache` and Redis (`del`). No Pub/Sub broadcast is included in Part 3.
+- **Invalidation (`gateway.invalidateCache(cacheKey)`):** Deletes from local cache and Redis (`del`), and publishes on `api-infra:cache:invalidate` so peer gateways clear any local copies immediately without recursive re-publishing.
 - **Failure Policy (`BYPASS`):** If Redis lookup fails or times out, `RedisResponseCache` logs a warning, sets `X-Cache: BYPASS`, and lets the already-authenticated and rate-limited request reach the backend cleanly. Rate-limit outages still fail closed at stage 8 (`503`).
-- **Part 4 Limitations:** `SingleFlightCoordinator` deduplicates misses and SWR refreshes **per gateway process**; distributed locks / cross-instance refresh coordination and distributed configuration belong to Part 4.
+
+---
+
+## Distributed Coordination and Configuration (Section 4, Part 4)
+
+### 1. Distributed Single-Flight Coordination
+Local `SingleFlightCoordinator` prevents duplicate misses inside a single gateway process, while `DistributedLock` ([`src/traffic/singleFlight.ts`](file:///d:/API-Infra/src/traffic/singleFlight.ts)) coordinates misses and SWR refreshes across gateway replicas when `cache.backend === "redis"` and `coordination.enabled !== false`:
+- **Layered Flow:** Concurrent misses on one gateway collapse locally first; only the local leader attempts to acquire `sf:<sha256(cacheKey)>` via `ACQUIRE_LOCK_LUA` (`SET key token NX PX lockTtlMs`) with a unique `UUID` token.
+- **Double-Check & Safe Release:** After acquiring the lock, the leader rechecks Redis cache before calling upstream; in `finally`, `RELEASE_LOCK_LUA` (`GET == token` then `DEL`) guarantees a slow leader never deletes another instance's lock after TTL expiration.
+- **Bounded Waiting & Leader Failure:** Followers poll `store.get(cacheKey)` every `retryIntervalMs` (`25ms`) up to `waitTimeoutMs` (`3000ms`), honoring client disconnects (`AbortController`) and overall request deadlines. If the lock expires or is released by a failing/uncacheable leader, waiting gateways re-acquire or fall back to direct upstream fetching; SWR refreshes follow the same distributed lock so only one gateway refreshes a stale key at a time.
+- **Redis Unavailability:** If lock coordination fails, already-authenticated/rate-limited requests degrade safely to upstream execution without bypassing security or rate limiting.
+
+### 2. Distributed Cache Invalidation (Redis Pub/Sub)
+- **Dedicated Subscriber Connection:** `RedisClientManager` ([`src/infra/redis.ts`](file:///d:/API-Infra/src/infra/redis.ts)) lazily creates one dedicated Pub/Sub connection (`client.duplicate()`) separate from command operations, automatically re-subscribes on reconnect, and unsubscribes + closes both sockets on shutdown.
+- **Propagation Flow:** `gateway.invalidateCache(cacheKey)` deletes local and Redis entries and publishes `{ type: "cache_invalidate", originId, cacheKey }` (no secrets or request bodies) to `api-infra:cache:invalidate`. Peer instances validate the JSON schema, ignore malformed payloads or self-originated messages, and delete `cacheKey` locally without re-publishing. Missing an event due to temporary disconnect still expires safely via entry TTL/SWR deadlines.
+
+### 3. Distributed Configuration Synchronization
+- **Authoritative Source (`configLoader`):** Each CLI gateway loads from the shared JSON config file (`GATEWAY_CONFIG` / `config/routes.json`) overlaid with its local process env (`loadGatewayConfigFromFile`). Pub/Sub notifications carry only `{ type: "config_reload", originId, version, configHash }`—never raw secrets, API keys, JWT secrets, or full config objects.
+- **Sync & Loop Prevention:** Calling `reloadConfig()` / `reloadFromSource()` validates the candidate config atomically, updates live routes/services/policies, and broadcasts `api-infra:config:reload` once. Receivers ignore self-originated or duplicate `configHash` notifications, serialize reloads from `configLoader()`, validate before applying (leaving active config intact on error), and apply with `{ broadcast: false }` to prevent reload loops. When Redis is unavailable, local reloads still work normally.
 
 ---
 
@@ -826,6 +844,10 @@ npm run build
 | `REDIS_CONNECT_TIMEOUT_MS` | Redis TCP connect timeout (ms) | `3000` |
 | `REDIS_MAX_RECONNECT_ATTEMPTS` | Max bounded reconnect attempts (`0..100`) | `5` |
 | `REDIS_RECONNECT_BASE_DELAY_MS` | Base reconnect backoff delay (ms) | `200` |
+| `GATEWAY_COORDINATION_ENABLED` | Enable distributed Single-Flight lock coordination | `true` (when Redis cache enabled) |
+| `GATEWAY_COORDINATION_LOCK_TTL_MS` | Distributed lock TTL (ms) | `10000` |
+| `GATEWAY_COORDINATION_WAIT_TIMEOUT_MS` | Max follower wait time for distributed lock (ms) | `3000` |
+| `GATEWAY_COORDINATION_RETRY_INTERVAL_MS` | Follower poll interval during lock wait (ms) | `25` |
 
 ### Running Locally (Two Terminals)
 1. Start the five lightweight backend services (`:4001`–`:4005`):
@@ -886,10 +908,10 @@ npx vitest run tests/integration  # Run real-HTTP integration tests only
 ```
 
 ### Verified Scenarios
-- **Unit Tests (15 files, 63 tests):**
-  - `redis.test.ts`: Redis disabled mode, connect/disconnect lifecycle, `GET`/`SET`/`DELETE`/`EXISTS`/`EXPIRE`/`TTL`/`PING`/`EVAL`, connection failure cleanup, and bounded reconnect strategy.
+- **Unit Tests (15 files, 66 tests):**
+  - `redis.test.ts`: Redis disabled mode, connect/disconnect lifecycle, `GET`/`SET`/`DELETE`/`EXISTS`/`EXPIRE`/`TTL`/`PING`/`EVAL`, connection failure cleanup, bounded reconnect strategy, and dedicated Pub/Sub reconnect/unsubscribe lifecycle.
   - `responseCache.test.ts`: Map + doubly linked list LRU access promotion & eviction, `maxEntries`, `maxTotalBytes`, `maxEntryBytes`, replacement byte accounting, TTL & SWR expiry, eligibility & tenant/identity/vary isolation, plus `RedisResponseCache` shared storage, SWR deadlines, invalidation & bypass behavior.
-  - `singleFlight.test.ts`: Single-flight leader/follower coordination, isolated follower abort & timeout deadlines, SWR background refresh deduplication, shutdown cancellation.
+  - `singleFlight.test.ts`: Single-flight leader/follower coordination, isolated follower abort & timeout deadlines, SWR background refresh deduplication, shutdown cancellation, plus `DistributedLock` mutual exclusion, ownership Lua verification, and TTL expiration.
   - `circuitBreaker.test.ts`: `CLOSED`/`OPEN`/`HALF_OPEN` transitions, `halfOpenMaxProbes` concurrency limit, `4xx` exclusion, `LoadBalancer` integration, and `clear()`.
   - `retry.test.ts`: Bodyless allowlist replayability, retryable vs non-retryable error filtering, exponential backoff + full jitter bounds, and `AbortSignal` wakeup.
   - `admissionController.test.ts`: Gateway & per-service capacity limits, `503` rejection, zero double-release and non-negative clamping.
@@ -899,11 +921,11 @@ npx vitest run tests/integration  # Run real-HTTP integration tests only
   - `tokenBucket.test.ts`: Token consumption, empty rejection, monotonic refill, capacity cap, `Retry-After` math, idle/LRU eviction, safe key derivation (`ip`, `apiKey`, `route`, `tenant`), plus `RedisTokenBucketLimiter` shared Lua consumption, concurrency safety & fail-closed errors.
   - `router.test.ts`: Exact > `:param` > prefix > `*` wildcard specificity, boundary safety, `405` allowed methods, runtime registration/unregistration, path rewriting.
   - `auth.test.ts`: HS256 JWT validation, `exp`/`iss`/`aud`, tampered signatures, SHA-256 API key validation + expiration, `tenantId` validation, `401` vs `403` RBAC separation.
-  - `config.test.ts`: `GATEWAY_*` and `REDIS_*` env overrides (including distributed backends), validation (`rateLimit`, `loadBalancing`, `ewmaAlpha`, `healthCheck`, `tenants`, `circuitBreaker`, `retry`, `cache`, `redis`), instance health toggle, deregistration.
+  - `config.test.ts`: `GATEWAY_*` and `REDIS_*` env overrides (including distributed backends and `GATEWAY_COORDINATION_*`), validation (`rateLimit`, `loadBalancing`, `ewmaAlpha`, `healthCheck`, `tenants`, `circuitBreaker`, `retry`, `cache`, `redis`, `coordination`), instance health toggle, deregistration.
   - `headers.test.ts`: Standard + `Connection`-nominated hop-by-hop stripping, spoofed `X-Auth-*`/`X-Tenant-Id` removal, `Host` preservation, `X-Forwarded-*`, `Via`, correlation IDs.
   - `pipeline.test.ts`: Onion execution order, short-circuiting with outer unwinding, error propagation, double-`next()` guard.
-- **Integration Tests (14 files, 44 controlled/live HTTP tests; 1 optional live-Redis test skipped when local Redis is stopped):**
-  - `distributed.test.ts`: Dual `GatewayServer` instances (A & B) sharing atomic Redis Token Bucket (concurrent burst, refill, tenant limits, `503` fail-closed outage) and shared Redis Response Cache (A miss -> B hit, tenant isolation, SWR refresh, invalidation, `X-Cache: BYPASS` on Redis outage), plus optional live Docker Redis multi-instance verification.
+- **Integration Tests (14 files, 46 controlled/live HTTP tests; 1 optional live-Redis test skipped when local Redis is stopped):**
+  - `distributed.test.ts`: Dual `GatewayServer` instances (A & B) sharing atomic Redis Token Bucket (concurrent burst, refill, tenant limits, `503` fail-closed outage), shared Redis Response Cache (A miss -> B hit, tenant isolation, SWR refresh, invalidation, `X-Cache: BYPASS` on Redis outage), distributed Single-Flight lock coordination & lock expiry recovery, Pub/Sub cache invalidation propagation, and loop-free authoritative config synchronization.
   - `redis.test.ts`: Gateway startup/shutdown with Redis disabled, unreachable Redis (`503` `/_gateway/health/redis` while `/_gateway/health` remains `200`), and connected Redis round-trip + graceful close.
   - `responseCache.test.ts`: Cache hit bypass of service admission/LB/EWMA/CB while honoring rate limits, tenant isolation & `Vary`, bypass on `private`/`Set-Cookie`/oversized/premature drop, chunked stream capture, concurrent single-flight + follower disconnect, SWR refresh, failed-refresh stale deadline, and `stop()` cleanup.
   - `circuitBreakerAndRetry.test.ts`: Live `5xx` circuit trip, sibling instance isolation, independence from `HealthChecker`, `HALF_OPEN` probe recovery, retry failover on `503` without extra tenant tokens, non-retry on `POST`/`4xx`, deadline expiry, client disconnect abort, and zero counter leaks.
@@ -920,11 +942,11 @@ npx vitest run tests/integration  # Run real-HTTP integration tests only
 
 ### Known Limitations
 - JWT verification supports `HS256` symmetric secrets; asymmetric `RS256`/JWKS support is not included yet.
-- While rate limiting (`backend: "redis"`) and response caching (`backend: "redis"`) share state across gateway instances via Redis, tenant concurrency counts, admission counters, circuit-breaker state, and health-check states remain per gateway process.
-- `SingleFlightCoordinator` miss coalescing and SWR refresh deduplication run per gateway process; distributed locks / cross-instance refresh coordination and Pub/Sub cache invalidation belong to Section 4 Part 4.
+- While rate limiting (`backend: "redis"`), response caching (`backend: "redis"`), distributed Single-Flight, cache invalidation, and config reload notifications coordinate via Redis, tenant concurrency counts, admission counters, circuit-breaker state, and active health-check states remain per gateway process.
+- Configuration synchronization relies on instances reading from a shared authoritative config file/source (`configLoader`); a database-backed or external config control plane is intentionally omitted.
+- Single-node Redis only (no Redis Cluster or Sentinel); if a gateway disconnects from Pub/Sub and misses an invalidation event, local entries expire cleanly via existing TTLs.
 - Retries intentionally cover only bodyless `GET`/`HEAD`/`OPTIONS`/`PUT`/`DELETE` requests (`POST`/`PATCH` and requests with bodies are never buffered or retried) and provide bounded at-least-once recovery rather than exactly-once semantics.
 - Response caching covers eligible completed `200` `GET` responses up to `maxEntryBytes` without RFC conditional `304`/`ETag` revalidation.
-- Route configuration is loaded from JSON/env and reloaded in memory via `reloadConfig()`; persistent versioned storage belongs to Section 4 (PostgreSQL).
 
 ---
 

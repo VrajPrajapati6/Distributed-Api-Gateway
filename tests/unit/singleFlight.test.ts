@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { ClientAbortedError, GatewayTimeoutError } from '../../src/core/errors.js';
-import { SingleFlightCoordinator } from '../../src/traffic/singleFlight.js';
+import {
+  ACQUIRE_LOCK_LUA,
+  buildDistributedLockKey,
+  DistributedLock,
+  RELEASE_LOCK_LUA,
+  SingleFlightCoordinator,
+} from '../../src/traffic/singleFlight.js';
 
 describe('SingleFlightCoordinator', () => {
   it('elects one leader, lets followers wait safely, and isolates follower abort', async () => {
@@ -71,5 +77,63 @@ describe('SingleFlightCoordinator', () => {
     await sf.shutdown(500);
     expect(aborted).toBe(true);
     expect(sf.refreshCount).toBe(0);
+  });
+});
+
+describe('DistributedLock', () => {
+  it('enforces mutual exclusion, unique ownership verification, TTL expiration, and safe release', async () => {
+    let nowMs = 1_000;
+    const locks = new Map<string, { token: string; expiresAtMs: number }>();
+
+    const fakeRedis = {
+      async eval(script: string, keys: string[] = [], args: Array<string | number> = []) {
+        const key = keys[0]!;
+        const current = locks.get(key);
+        if (current && nowMs >= current.expiresAtMs) locks.delete(key);
+
+        if (script === ACQUIRE_LOCK_LUA) {
+          if (locks.has(key)) return 0;
+          locks.set(key, { token: String(args[0]), expiresAtMs: nowMs + Number(args[1]) });
+          return 1;
+        }
+        if (script === RELEASE_LOCK_LUA) {
+          const entry = locks.get(key);
+          if (entry && entry.token === String(args[0])) {
+            locks.delete(key);
+            return 1;
+          }
+          return 0;
+        }
+        throw new Error('Unexpected script');
+      },
+    };
+
+    const lockA = new DistributedLock(fakeRedis, 500);
+    const lockB = new DistributedLock(fakeRedis, 500);
+    expect(buildDistributedLockKey('k:secret').startsWith('sf:')).toBe(true);
+
+    const tokenA = await lockA.tryAcquire('cache-key-1', 100);
+    expect(tokenA).toBeTruthy();
+    expect(await lockB.tryAcquire('cache-key-1', 100)).toBeNull();
+
+    // Wrong token cannot delete A's lock
+    expect(await lockB.release('cache-key-1', 'wrong-token')).toBe(false);
+    expect(await lockB.tryAcquire('cache-key-1', 100)).toBeNull();
+
+    // Advance past lock TTL -> B acquires new token; late release by A cannot delete B's lock!
+    nowMs += 150;
+    const tokenB = await lockB.tryAcquire('cache-key-1', 100);
+    expect(tokenB).toBeTruthy();
+    expect(tokenB).not.toBe(tokenA);
+    expect(await lockA.release('cache-key-1', tokenA!)).toBe(false);
+    expect(await lockB.release('cache-key-1', tokenB!)).toBe(true);
+    expect(locks.size).toBe(0);
+
+    // Release swallows Redis errors safely, while tryAcquire surfaces unavailability
+    const broken = new DistributedLock({
+      async eval() { throw new Error('REDIS_DOWN'); },
+    }, 50);
+    await expect(broken.tryAcquire('k', 100)).rejects.toThrow(/REDIS_DOWN/);
+    expect(await broken.release('k', 'tok')).toBe(false);
   });
 });

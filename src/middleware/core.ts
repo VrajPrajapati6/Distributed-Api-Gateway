@@ -36,7 +36,11 @@ import {
   RETRYABLE_UPSTREAM_STATUSES,
   waitForBackoff,
 } from '../traffic/retry.js';
-import type { SingleFlightCoordinator } from '../traffic/singleFlight.js';
+import {
+  sleepWithAbort,
+  type DistributedLock,
+  type SingleFlightCoordinator,
+} from '../traffic/singleFlight.js';
 import type { TenantConcurrencyLimiter } from '../traffic/tenantLimiter.js';
 import {
   buildRateLimitKey,
@@ -384,9 +388,11 @@ export function responseCacheMiddleware(
     cache: ResponseCache;
     redisCache?: RedisResponseCache;
     singleFlight: SingleFlightCoordinator;
+    distributedLock?: DistributedLock;
+    logger?: Logger;
   }
 ): Middleware {
-  const { cache, redisCache, singleFlight, getConfig, selector } = deps;
+  const { cache, redisCache, singleFlight, distributedLock, logger, getConfig, selector } = deps;
 
   return {
     name: 'responseCache',
@@ -405,7 +411,8 @@ export function responseCacheMiddleware(
       }
 
       const backend = routeCfg.backend ?? cfg.cache?.backend ?? 'local';
-      const store: CacheStoreBackend | undefined = backend === 'redis' ? redisCache : cache;
+      const useRedis = backend === 'redis';
+      const store: CacheStoreBackend | undefined = useRedis ? redisCache : cache;
       if (!store) {
         if (!ctx.res.headersSent) ctx.res.setHeader('X-Cache', 'BYPASS');
         await next();
@@ -420,7 +427,7 @@ export function responseCacheMiddleware(
 
       if (initial.status === 'stale') {
         writeCachedResponse(ctx, initial.entry, 'STALE');
-        scheduleBackgroundRefresh(ctx, deps, store, singleFlight, cacheKey, cfg.cache, routeCfg);
+        scheduleBackgroundRefresh(ctx, deps, store, singleFlight, cacheKey, cfg.cache, routeCfg, useRedis);
         return;
       }
 
@@ -436,6 +443,16 @@ export function responseCacheMiddleware(
         return budgetMs - ctx.elapsedMs();
       };
 
+      const runUpstreamMiss = async () => {
+        ctx.responseCapture = createCaptureSink(store, cacheKey, cfg.cache, routeCfg);
+        if (!ctx.res.headersSent) ctx.res.setHeader('X-Cache', 'MISS');
+        try {
+          await next();
+        } finally {
+          ctx.responseCapture = undefined;
+        }
+      };
+
       while (true) {
         if (ctx.abortController.signal.aborted) {
           throw toAbortError(ctx.abortController.signal.reason);
@@ -443,12 +460,26 @@ export function responseCacheMiddleware(
 
         const flight = singleFlight.acquireOrWait(cacheKey, ctx.abortController.signal, getRemainingTimeoutMs);
         if (flight.isLeader) {
-          ctx.responseCapture = createCaptureSink(store, cacheKey, cfg.cache, routeCfg);
-          if (!ctx.res.headersSent) ctx.res.setHeader('X-Cache', 'MISS');
           try {
-            await next();
+            const coordEnabled = useRedis && Boolean(distributedLock) && Boolean(cfg.redis?.enabled) && cfg.coordination?.enabled !== false;
+            if (!coordEnabled) {
+              await runUpstreamMiss();
+            } else {
+              await coordinateDistributedMiss({
+                ctx,
+                next,
+                store,
+                cacheKey,
+                routeCfg,
+                deps,
+                useRedis,
+                distributedLock: distributedLock!,
+                getRemainingTimeoutMs,
+                runUpstreamMiss,
+                logger,
+              });
+            }
           } finally {
-            ctx.responseCapture = undefined;
             flight.release();
           }
           return;
@@ -462,7 +493,7 @@ export function responseCacheMiddleware(
         }
         if (afterWait.status === 'stale') {
           writeCachedResponse(ctx, afterWait.entry, 'STALE');
-          scheduleBackgroundRefresh(ctx, deps, store, singleFlight, cacheKey, cfg.cache, routeCfg);
+          scheduleBackgroundRefresh(ctx, deps, store, singleFlight, cacheKey, cfg.cache, routeCfg, useRedis);
           return;
         }
         if (afterWait.bypassCache) {
@@ -473,6 +504,103 @@ export function responseCacheMiddleware(
       }
     },
   };
+}
+
+async function coordinateDistributedMiss(params: {
+  ctx: RequestContext;
+  next: () => Promise<void>;
+  store: CacheStoreBackend;
+  cacheKey: string;
+  routeCfg: RouteCacheConfig;
+  deps: UpstreamExecutionDeps & {
+    cache: ResponseCache;
+    redisCache?: RedisResponseCache;
+    singleFlight: SingleFlightCoordinator;
+    distributedLock?: DistributedLock;
+    logger?: Logger;
+  };
+  useRedis: boolean;
+  distributedLock: DistributedLock;
+  getRemainingTimeoutMs: () => number;
+  runUpstreamMiss: () => Promise<void>;
+  logger?: Logger;
+}): Promise<void> {
+  const { ctx, next, store, cacheKey, routeCfg, deps, useRedis, distributedLock, getRemainingTimeoutMs, runUpstreamMiss, logger } = params;
+  const cfg = deps.getConfig();
+  const lockTtlMs = cfg.coordination?.lockTtlMs ?? 10_000;
+  const waitTimeoutMs = cfg.coordination?.waitTimeoutMs ?? 3_000;
+  const retryIntervalMs = cfg.coordination?.retryIntervalMs ?? 25;
+  const waitDeadlineAt = performance.now() + waitTimeoutMs;
+
+  while (true) {
+    if (ctx.abortController.signal.aborted) {
+      throw toAbortError(ctx.abortController.signal.reason);
+    }
+    const remainingRequestMs = getRemainingTimeoutMs();
+    if (remainingRequestMs <= 0) {
+      throw new GatewayTimeoutError('Request exceeded timeout during distributed cache coordination');
+    }
+
+    let token: string | null;
+    try {
+      token = await distributedLock.tryAcquire(cacheKey, lockTtlMs);
+    } catch (err) {
+      logger?.warn('Distributed cache lock unavailable, falling back to direct miss fetch', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      await runUpstreamMiss();
+      return;
+    }
+
+    if (token !== null) {
+      try {
+        const doubleCheck = await store.get(cacheKey);
+        if (doubleCheck.status === 'fresh') {
+          writeCachedResponse(ctx, doubleCheck.entry, 'HIT');
+          return;
+        }
+        if (doubleCheck.status === 'stale') {
+          writeCachedResponse(ctx, doubleCheck.entry, 'STALE');
+          scheduleBackgroundRefresh(ctx, deps, store, deps.singleFlight, cacheKey, cfg.cache, routeCfg, useRedis);
+          return;
+        }
+        if (doubleCheck.bypassCache) {
+          if (!ctx.res.headersSent) ctx.res.setHeader('X-Cache', 'BYPASS');
+          await next();
+          return;
+        }
+        await runUpstreamMiss();
+        return;
+      } finally {
+        await distributedLock.release(cacheKey, token);
+      }
+    }
+
+    const remainingWaitMs = waitDeadlineAt - performance.now();
+    if (remainingWaitMs <= 0) {
+      await runUpstreamMiss();
+      return;
+    }
+
+    const delayMs = Math.max(1, Math.min(retryIntervalMs, remainingWaitMs, remainingRequestMs));
+    await sleepWithAbort(delayMs, ctx.abortController.signal);
+
+    const afterWait = await store.get(cacheKey);
+    if (afterWait.status === 'fresh') {
+      writeCachedResponse(ctx, afterWait.entry, 'HIT');
+      return;
+    }
+    if (afterWait.status === 'stale') {
+      writeCachedResponse(ctx, afterWait.entry, 'STALE');
+      scheduleBackgroundRefresh(ctx, deps, store, deps.singleFlight, cacheKey, cfg.cache, routeCfg, useRedis);
+      return;
+    }
+    if (afterWait.bypassCache) {
+      if (!ctx.res.headersSent) ctx.res.setHeader('X-Cache', 'BYPASS');
+      await next();
+      return;
+    }
+  }
 }
 
 /** Terminal middleware handling per-attempt service admission, LB selection, circuit breaking, and retries. */
@@ -613,12 +741,13 @@ function createCaptureSink(
 
 function scheduleBackgroundRefresh(
   ctx: RequestContext,
-  deps: UpstreamExecutionDeps,
+  deps: UpstreamExecutionDeps & { distributedLock?: DistributedLock },
   store: CacheStoreBackend,
   singleFlight: SingleFlightCoordinator,
   cacheKey: string,
   globalCfg: CacheConfig | undefined,
-  routeCfg: RouteCacheConfig
+  routeCfg: RouteCacheConfig,
+  useRedis = false
 ): void {
   const route = ctx.route!;
   const upstreamPath = ctx.upstreamPath!;
@@ -673,9 +802,34 @@ function scheduleBackgroundRefresh(
       elapsedMs: () => Number(process.hrtime.bigint() - startNs) / 1_000_000,
     };
 
+    let lockToken: string | null = null;
+    const coordEnabled = useRedis && Boolean(deps.distributedLock) && Boolean(cfg.redis?.enabled) && cfg.coordination?.enabled !== false;
+    if (coordEnabled) {
+      const lockTtlMs = cfg.coordination?.lockTtlMs ?? 10_000;
+      try {
+        lockToken = await deps.distributedLock!.tryAcquire(cacheKey, lockTtlMs);
+      } catch {
+        clearTimeout(timer);
+        shutdownSignal.removeEventListener('abort', onShutdown);
+        return;
+      }
+      if (!lockToken) {
+        clearTimeout(timer);
+        shutdownSignal.removeEventListener('abort', onShutdown);
+        return;
+      }
+    }
+
     try {
+      if (coordEnabled) {
+        const recheck = await store.get(cacheKey);
+        if (recheck.status === 'fresh') return;
+      }
       await executeUpstreamAttempts(bgCtx, deps, { skipDownstreamResponse: true });
     } finally {
+      if (lockToken && deps.distributedLock) {
+        await deps.distributedLock.release(cacheKey, lockToken);
+      }
       clearTimeout(timer);
       shutdownSignal.removeEventListener('abort', onShutdown);
     }

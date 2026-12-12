@@ -340,4 +340,37 @@ describe('Configuration & Service Registry', () => {
       })
     ).toThrow(/redisTimeoutMs/);
   });
+
+  it('validates coordination options and applies GATEWAY_COORDINATION_* env overrides', () => {
+    const withEnv = validateGatewayConfig(
+      applyEnvOverrides(baseInput, {
+        GATEWAY_COORDINATION_ENABLED: 'true',
+        GATEWAY_COORDINATION_LOCK_TTL_MS: '8000',
+        GATEWAY_COORDINATION_WAIT_TIMEOUT_MS: '2000',
+        GATEWAY_COORDINATION_RETRY_INTERVAL_MS: '30',
+      })
+    );
+
+    expect(withEnv.coordination).toEqual({
+      enabled: true,
+      lockTtlMs: 8000,
+      waitTimeoutMs: 2000,
+      retryIntervalMs: 30,
+    });
+
+    expect(() =>
+      validateGatewayConfig(applyEnvOverrides(baseInput, { GATEWAY_COORDINATION_ENABLED: 'nope' }))
+    ).toThrow(/coordination\.enabled must be a boolean/);
+
+    expect(() =>
+      validateGatewayConfig({ ...baseInput, coordination: { enabled: true, lockTtlMs: 0 } })
+    ).toThrow(/coordination\.lockTtlMs/);
+
+    expect(() =>
+      validateGatewayConfig({
+        ...baseInput,
+        coordination: { enabled: true, waitTimeoutMs: 100, retryIntervalMs: 200 },
+      })
+    ).toThrow(/retryIntervalMs must be <= coordination\.waitTimeoutMs/);
+  });
 });
