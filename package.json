@@ -9,6 +9,7 @@
     "typecheck": "tsc --noEmit",
     "benchmark": "tsx scripts/benchmark.ts",
     "start": "node --env-file-if-exists=.env dist/index.js",
+    "start:render": "./node_modules/.bin/tsx services/startAll.ts & sleep 3 && GATEWAY_HOST=0.0.0.0 GATEWAY_PORT=${PORT:-8080} exec node dist/index.js",
     "dev:gateway": "tsx --env-file-if-exists=.env src/index.ts",
     "dev:services": "tsx services/startAll.ts",
     "test": "vitest run",
