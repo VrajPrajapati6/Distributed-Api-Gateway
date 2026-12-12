@@ -37,6 +37,7 @@ import { TenantConcurrencyLimiter } from '../traffic/tenantLimiter.js';
 import { RedisTokenBucketLimiter, TokenBucketLimiter } from '../traffic/tokenBucket.js';
 import { RedisClientManager } from '../infra/redis.js';
 import { GatewayMetrics } from '../observability/metrics.js';
+import { GATEWAY_PLAYGROUND_HTML } from '../ui/playground.js';
 import { StructuredLogger, type Logger } from '../utils/logger.js';
 
 export const CONFIG_RELOAD_CHANNEL = 'api-infra:config:reload';
@@ -156,6 +157,13 @@ export class GatewayServer {
       .use({
         name: 'gatewayHealth',
         handle: async (ctx, next) => {
+          if (ctx.method === 'GET' && ctx.url.pathname === '/' && !this.router.listRoutes().some((r) => r.pathPrefix === '/')) {
+            ctx.state.set('internalRoute', '_playground');
+            ctx.shortCircuited = true;
+            ctx.res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+            ctx.res.end(GATEWAY_PLAYGROUND_HTML);
+            return;
+          }
           const metricsEnabled = this.activeConfig.observability?.metricsEnabled !== false;
           const metricsPath = this.activeConfig.observability?.metricsPath ?? '/metrics';
           if (metricsEnabled && ctx.method === 'GET' && ctx.url.pathname === metricsPath) {

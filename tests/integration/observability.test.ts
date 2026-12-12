@@ -113,6 +113,12 @@ describe('Observability & Production Engineering Integration', () => {
       const addr = await gateway.start();
       const base = `http://${addr.host}:${addr.port}`;
 
+      // 0. GET / serves the interactive Gateway Explorer HTML without requiring auth or touching backend.
+      const uiRes = await fetch(`${base}/`);
+      expect(uiRes.status).toBe(200);
+      expect(uiRes.headers.get('content-type')).toContain('text/html');
+      expect(await uiRes.text()).toContain('Distributed API Gateway');
+
       // 1. /metrics requires NO auth, bypasses rate limit & backend, and starts idle (active=0).
       const initialMetricsRes = await fetch(`${base}/metrics`);
       expect(initialMetricsRes.status).toBe(200);
@@ -158,6 +164,7 @@ describe('Observability & Production Engineering Integration', () => {
       const finalMetricsRes = await fetch(`${base}/metrics`);
       const text = await finalMetricsRes.text();
 
+      expect(text).toContain('gateway_http_requests_total{method="GET",route="_playground",status_code="200"} 1');
       expect(text).toContain('gateway_http_requests_total{method="GET",route="obs-items",status_code="200"} 2');
       expect(text).toContain('gateway_http_requests_total{method="GET",route="obs-items",status_code="429"} 1');
       expect(text).toContain('gateway_http_requests_total{method="GET",route="obs-uncached",status_code="503"} 1');

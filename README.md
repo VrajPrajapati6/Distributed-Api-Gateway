@@ -109,7 +109,7 @@ flowchart TD
         direction TB
         S1["1. Request Context\n(Request ID, Trace ID & Disconnect Signal)"] --> S2["2. Request Logger & Metrics\n(JSON Logs, Active & Total Counters)"]
         S2 --> S3["3. Error Handler\n(Unified 400-504 JSON Responses)"]
-        S3 --> S4["4. Internal Endpoints\n(/_gateway/health, /_gateway/health/redis, /metrics)"]
+        S3 --> S4["4. Internal Endpoints\n(/ Explorer UI, /_gateway/health, /_gateway/health/redis, /metrics)"]
         S4 --> S5["5. Gateway Capacity Check\n(Global Admission Limit -> 503)"]
         S5 --> S6["6. Route Resolution\n(Path Matching & Rewriting -> 404 / 405)"]
         S6 --> S7["7. Authentication & Authorization\n(JWT, API Key & RBAC -> 401 / 403)"]
@@ -649,6 +649,8 @@ distributed-api-gateway/
 │   │   ├── singleFlight.ts
 │   │   ├── tenantLimiter.ts
 │   │   └── tokenBucket.ts
+│   ├── ui/
+│   │   └── playground.ts
 │   ├── utils/
 │   │   └── logger.ts
 │   └── index.ts
@@ -738,8 +740,8 @@ docker compose ps
 ```
 
 Endpoints once containers are healthy:
-- **Gateway A:** `http://127.0.0.1:8080` (`/_gateway/health`, `/_gateway/health/redis`, `/metrics`)
-- **Gateway B:** `http://127.0.0.1:8081` (`/_gateway/health`, `/_gateway/health/redis`, `/metrics`)
+- **Gateway A:** `http://127.0.0.1:8080` (`/` interactive explorer console, `/_gateway/health`, `/_gateway/health/redis`, `/metrics`)
+- **Gateway B:** `http://127.0.0.1:8081` (`/` interactive explorer console, `/_gateway/health`, `/_gateway/health/redis`, `/metrics`)
 - **Prometheus:** `http://127.0.0.1:9090` (Targets: `http://127.0.0.1:9090/targets`)
 - **Grafana:** `http://127.0.0.1:3000` (local default login configured in `docker-compose.yml` / `.env.example`: `admin` / `admin` via `GRAFANA_ADMIN_USER` and `GRAFANA_ADMIN_PASSWORD`; replace these defaults outside local development)
 
