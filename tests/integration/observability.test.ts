@@ -201,8 +201,8 @@ describe('Observability & Production Engineering Integration', () => {
     const promYaml = await fs.readFile(path.resolve('monitoring/prometheus/prometheus.yml'), 'utf8');
     expect(promYaml).toContain('scrape_interval: 5s');
     expect(promYaml).toContain('metrics_path: /metrics');
-    expect(promYaml).toContain('host.docker.internal:8080');
-    expect(promYaml).toContain('host.docker.internal:8081');
+    expect(promYaml).toContain('gateway-a:8080');
+    expect(promYaml).toContain('gateway-b:8081');
     expect(promYaml).toContain('gateway-a');
     expect(promYaml).toContain('gateway-b');
 

@@ -40,7 +40,7 @@ export async function startLightweightService(opts: {
   host?: string;
   routes: ServiceRoute[];
 }): Promise<RunningService> {
-  const host = opts.host ?? '127.0.0.1';
+  const host = opts.host ?? process.env.SERVICES_HOST ?? '127.0.0.1';
   const server = http.createServer(async (req, res) => {
     const method = (req.method ?? 'GET').toUpperCase();
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? host}`);

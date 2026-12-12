@@ -391,4 +391,11 @@ describe('Configuration & Service Registry', () => {
       validateGatewayConfig({ ...baseInput, observability: { metricsEnabled: true, metricsPath: 'metrics' } })
     ).toThrow(/observability\.metricsPath must start with "\/"/);
   });
+
+  it('rewrites registered service hostnames when GATEWAY_BACKEND_HOST is set', () => {
+    const overridden = validateGatewayConfig(
+      applyEnvOverrides(baseInput, { GATEWAY_BACKEND_HOST: 'backends' })
+    );
+    expect(overridden.services['user-service']?.instances[0]?.url).toBe('http://backends:4001/');
+  });
 });

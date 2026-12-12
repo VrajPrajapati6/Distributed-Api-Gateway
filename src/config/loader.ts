@@ -239,7 +239,42 @@ export function applyEnvOverrides(
     };
   }
 
-  return { ...input, loadBalancing, ewmaAlpha, healthCheck, circuitBreaker, retry, cache, redis, coordination, observability, server, security, rateLimit };
+  let services = input.services;
+  if (env.GATEWAY_BACKEND_HOST && input.services) {
+    const targetHost = env.GATEWAY_BACKEND_HOST.trim();
+    if (targetHost) {
+      services = Object.fromEntries(
+        Object.entries(input.services).map(([svcKey, svcCfg]) => [
+          svcKey,
+          {
+            ...svcCfg,
+            instances: svcCfg.instances.map((inst) => {
+              const parsed = new URL(inst.url);
+              parsed.hostname = targetHost;
+              return { ...inst, url: parsed.toString() };
+            }),
+          },
+        ])
+      );
+    }
+  }
+
+  return {
+    ...input,
+    loadBalancing,
+    ewmaAlpha,
+    healthCheck,
+    circuitBreaker,
+    retry,
+    cache,
+    redis,
+    coordination,
+    observability,
+    ...(services !== undefined && { services }),
+    server,
+    security,
+    rateLimit,
+  };
 }
 
 export function validateGatewayConfig(input: GatewayConfigInput): GatewayConfig {

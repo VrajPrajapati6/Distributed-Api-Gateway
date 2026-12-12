@@ -705,22 +705,21 @@ docker compose exec redis redis-cli KEYS "*"
 - `requestLoggerMiddleware` emits structured single-line JSON including `requestId`, `traceId`, `method`, normalized `route`, `path`, `statusCode`, `durationMs`, `service`, `instanceId`, `subject`, `tenantId`, `shortCircuited`, and `aborted`.
 - `StructuredLogger` automatically redacts sensitive field names (`authorization`, `x-api-key`, `password`, `secret`, `token`, `cookie`, `set-cookie`) to `"[REDACTED]"`.
 
-### 3. Prometheus & Grafana Stack (Docker Compose)
-[`docker-compose.yml`](file:///d:/API-Infra/docker-compose.yml) runs three containers:
-- **Redis** (`redis:7.4-alpine`, port `6379`)
-- **Prometheus** (`prom/prometheus:v2.55.1`, port `9090`), configured via [`monitoring/prometheus/prometheus.yml`](file:///d:/API-Infra/monitoring/prometheus/prometheus.yml) with `5s` scrape interval targeting `gateway-a` (`host.docker.internal:8080`) and `gateway-b` (`host.docker.internal:8081`) at `/metrics`
-- **Grafana OSS** (`grafana/grafana-oss:11.3.1`, port `3000`), auto-provisioning the Prometheus datasource ([`monitoring/grafana/provisioning/datasources/prometheus.yml`](file:///d:/API-Infra/monitoring/grafana/provisioning/datasources/prometheus.yml)) and the **API Infrastructure - Gateway Observability** dashboard ([`monitoring/grafana/dashboards/api-gateway.json`](file:///d:/API-Infra/monitoring/grafana/dashboards/api-gateway.json)) with panels for Overview, Latency (`avg`/`p50`/`p95`/`p99`), Traffic Management, Cache & Redis, and Multi-Instance Comparison.
+### 3. Full Stack in Docker Compose (`backends`, `gateway-a`, `gateway-b`, `redis`, `prometheus`, `grafana`)
+[`docker-compose.yml`](file:///d:/API-Infra/docker-compose.yml) builds one shared Node image from [`Dockerfile`](file:///d:/API-Infra/Dockerfile) and launches the entire platform in one command:
+- **Backends** (`api-infra-backends`): All five lightweight backend services (`:4001`–`:4005`) bound to `SERVICES_HOST=0.0.0.0`
+- **Redis** (`api-infra-redis`, port `6379`): Shared rate-limit, response cache, Single-Flight lock, and Pub/Sub store
+- **Gateway A** (`api-infra-gateway-a`, port `8080`) & **Gateway B** (`api-infra-gateway-b`, port `8081`): Listening on `0.0.0.0`, wired to `redis://redis:6379` and `GATEWAY_BACKEND_HOST=backends`
+- **Prometheus** (`prom/prometheus:v2.55.1`, port `9090`), scraping `gateway-a:8080` and `gateway-b:8081` every `5s` via [`monitoring/prometheus/prometheus.yml`](file:///d:/API-Infra/monitoring/prometheus/prometheus.yml)
+- **Grafana OSS** (`grafana/grafana-oss:11.3.1`, port `3000`), auto-provisioning the Prometheus datasource ([`monitoring/grafana/provisioning/datasources/prometheus.yml`](file:///d:/API-Infra/monitoring/grafana/provisioning/datasources/prometheus.yml)) and **API Infrastructure - Gateway Observability** dashboard ([`monitoring/grafana/dashboards/api-gateway.json`](file:///d:/API-Infra/monitoring/grafana/dashboards/api-gateway.json))
 
 ```powershell
-# Start Redis, Prometheus (:9090), and Grafana (:3000)
-docker compose up -d
+# Start the entire platform (backends, Gateway A & B, Redis, Prometheus, Grafana)
+docker compose up --build -d
 docker compose ps
 
-# Start backend services + Gateway A (:8080) + Gateway B (:8081)
-npm run dev:services
-# In separate terminals:
-npm run dev:gateway
-$env:GATEWAY_PORT="8081"; npm run dev:gateway
+# Stop everything cleanly
+docker compose down
 ```
 
 Access UIs locally:
@@ -781,11 +780,13 @@ Methodology: runs in-process against an ephemeral `node:http` backend and `Gatew
 
 ```text
 API-Infra/
+├── .dockerignore                       # Excludes build/test/monitoring clutter from app image context
 ├── .env.example                        # Safe local environment variable template (copy to .env)
-├── docker-compose.yml                  # Redis 7.4, Prometheus v2.55.1 & Grafana OSS 11.3.1 stack
+├── Dockerfile                          # Shared Node 22 image for backends, Gateway A, and Gateway B
+├── docker-compose.yml                  # Single-command full stack: backends, gateway-a/b, Redis, Prometheus, Grafana
 ├── monitoring/
 │   ├── prometheus/
-│   │   └── prometheus.yml              # 5s scrape config for Gateway A (:8080) & Gateway B (:8081)
+│   │   └── prometheus.yml              # 5s scrape config for gateway-a:8080 & gateway-b:8081
 │   └── grafana/
 │       ├── provisioning/               # Auto-provisioned Prometheus datasource & dashboard provider
 │       └── dashboards/
@@ -897,6 +898,8 @@ npm run build
 | `GATEWAY_CONFIG` | Path to JSON config file | `config/routes.json` |
 | `GATEWAY_HOST` | Bind host | `127.0.0.1` |
 | `GATEWAY_PORT` | Bind port | `8080` |
+| `GATEWAY_BACKEND_HOST` | Override service instance hostnames (e.g. `backends` in Docker) | *(unset)* |
+| `SERVICES_HOST` | Bind host for `npm run dev:services` (`0.0.0.0` in Docker) | `127.0.0.1` |
 | `GATEWAY_LOG_LEVEL` | `debug`, `info`, `warn`, `error`, `silent` | `info` |
 | `GATEWAY_REQUEST_TIMEOUT_MS` | Global request deadline (ms) | `15000` |
 | `GATEWAY_CONNECT_TIMEOUT_MS` | TCP connect deadline (ms) | `3000` |
