@@ -1,6 +1,6 @@
-# API Infrastructure — Gateway Core, Traffic Management & Distributed Infrastructure (Sections 1–4)
+# API Infrastructure — Gateway Core, Traffic Management, Distributed Infrastructure & Observability (Sections 1–5)
 
-A centralized, modular **API Gateway and HTTP/1.1 Reverse Proxy** built from first principles using **Node.js (`node:http`, `node:https`, `node:crypto`)** and **strict TypeScript** with the official **`redis`** client for Section 4 distributed state infrastructure.
+A centralized, modular **API Gateway and HTTP/1.1 Reverse Proxy** built from first principles using **Node.js (`node:http`, `node:https`, `node:crypto`)** and **strict TypeScript**, with **`redis`** for Section 4 distributed state infrastructure and **`prom-client` + Prometheus + Grafana OSS** for Section 5 observability.
 
 ---
 
@@ -22,10 +22,10 @@ Part 1 establishes the **Gateway Core Engine** across seven foundational enginee
 7. **Concurrency, Timeouts & Resource Management** — Non-blocking asynchronous I/O, backpressure via `stream.pipe`, `AbortController` disconnect/timeout propagation, connection timeouts (`connectTimeoutMs`), isolated per-request error boundaries, and graceful connection draining on shutdown.
 
 ### Scope & Limitations (Intentional Boundaries)
-Section 1 (Gateway Core Engine), Section 2 (Intelligent Traffic Management, Parts 1–5), Section 3 (Performance & Reliability Engine: Circuit Breaker, Retry Mechanism, Response Caching, Stampede Protection), and **Section 4 (Distributed Infrastructure, Parts 1–4: Redis State, Distributed Rate Limiting, Distributed Caching, Distributed Single-Flight, Pub/Sub Cache Invalidation, and Config Synchronization)** are complete. Only Section 5 remains deferred:
+All five major engineering sections are complete: **Section 1 (Gateway Core Engine)**, **Section 2 (Intelligent Traffic Management, Parts 1–5)**, **Section 3 (Performance & Reliability Engine: Circuit Breaker, Retry Mechanism, Response Caching, Stampede Protection)**, **Section 4 (Distributed Infrastructure, Parts 1–4)**, and **Section 5 (Observability & Production Engineering: Prometheus Metrics, Grafana OSS Dashboards, Structured Correlation Logging, and Benchmarking)**. Intentional project boundaries:
 - No Sliding Window / Fixed Window / Leaky Bucket / GCRA rate limiters, Weighted/P2C/Consistent-Hashing load balancers, or Deficit Round Robin / WFQ scheduling.
-- No Redis Cluster/Sentinel, Kubernetes, or database-backed config platforms.
-- No Prometheus/Grafana/OpenTelemetry observability exporters or multi-container gateway deployment (Section 5).
+- No Redis Cluster/Sentinel, Kubernetes, or PostgreSQL/database-backed config control plane.
+- Observability uses Prometheus + Grafana OSS + JSON logging only (no Loki, Jaeger, Alertmanager, OpenTelemetry Collector, ELK, or paid SaaS platforms).
 
 ---
 
@@ -41,7 +41,7 @@ flowchart TD
         MW1["1. requestContextMiddleware"]
         MW2["2. requestLoggerMiddleware"]
         MW3["3. errorHandlerMiddleware"]
-        MW4["4. gatewayHealth (/_gateway/health & /_gateway/health/redis)"]
+        MW4["4. gatewayHealth (/_gateway/health, /_gateway/health/redis, /metrics)"]
         MW5["5. gatewayAdmissionMiddleware (503)"]
         MW6["6. routeResolverMiddleware"]
         MW7["7. authMiddleware (JWT / API Key / RBAC)"]
@@ -673,6 +673,84 @@ docker compose exec redis redis-cli KEYS "*"
 
 ---
 
+## Observability and Production Engineering (Section 5)
+
+### 1. Prometheus Metrics & Instrumentation ([`src/observability/metrics.ts`](file:///d:/API-Infra/src/observability/metrics.ts))
+- **Endpoint (`GET /metrics`):** Handled in the `gatewayHealth` pipeline stage before `gatewayAdmissionMiddleware`, bypassing authentication, rate limiting, caching, and backend proxying. Self-scrapes are excluded from `gateway_http_requests_active` and `gateway_http_requests_total` so idle scrapes accurately report `0` active requests.
+- **Registry Isolation & Zero Timers:** Each `GatewayServer` creates an isolated `prom-client` `Registry` cleared during `stop()`, using scrape-time `collect()` callbacks for process RSS/heap, backend active connections, circuit breaker states, and Redis connection status instead of background timers.
+- **Bounded Label Cardinality:** Labels use normalized `route` IDs (never raw URLs/queries), `service`, `instance`, `method`, `status_code`, and bounded error/result enums—never user IDs, API keys, tenant IDs, or request IDs.
+
+| Metric | Type | Labels | Purpose |
+|---|---|---|---|
+| `gateway_http_requests_total` | Counter | `method`, `route`, `status_code` | Total HTTP responses by normalized route and status |
+| `gateway_http_request_duration_seconds` | Histogram | `method`, `route` | End-to-end request latency (`0.001`s–`10`s buckets for avg/p50/p95/p99) |
+| `gateway_http_requests_active` | Gauge | — | In-flight requests (clamped non-negative) |
+| `gateway_upstream_request_duration_seconds` | Histogram | `service`, `instance` | Actual upstream proxy round-trip duration |
+| `gateway_upstream_errors_total` | Counter | `service`, `instance`, `error_type` | `connection_error`, `timeout`, `upstream_5xx`, `stream_error`, `client_aborted`, `other` |
+| `gateway_rate_limit_decisions_total` | Counter | `strategy`, `backend`, `result` | `allowed`, `rejected`, or `error` across local & Redis buckets |
+| `gateway_load_balancer_selections_total` | Counter | `service`, `instance`, `strategy` | Selections across Round Robin and Least Connections |
+| `gateway_circuit_breaker_transitions_total` | Counter | `service`, `instance`, `from`, `to` | Actual state changes (`CLOSED`, `OPEN`, `HALF_OPEN`) |
+| `gateway_retry_attempts_total` | Counter | `service`, `outcome` | `retry`, `success`, `exhausted` |
+| `gateway_cache_requests_total` | Counter | `route`, `backend`, `result` | `hit`, `miss`, `stale`, `bypass` |
+| `gateway_redis_operation_duration_seconds` | Histogram | `operation` | Redis command duration (`get`, `set`, `delete`, `exists`, `expire`, `ttl`, `ping`, `eval`, `publish`) |
+| `gateway_redis_errors_total` | Counter | `operation` | Redis command errors by operation |
+| `gateway_backend_active_connections` | Gauge (scrape) | `service`, `instance` | Current gateway-tracked active connections per backend instance |
+| `gateway_circuit_breaker_state` | Gauge (scrape) | `service`, `instance` | `0=CLOSED`, `1=HALF_OPEN`, `2=OPEN` |
+| `gateway_redis_connected` | Gauge (scrape) | — | `1=connected`, `0=disconnected/disabled` |
+| `gateway_process_resident_memory_bytes` | Gauge (scrape) | — | Node.js process RSS bytes |
+| `gateway_process_heap_used_bytes` | Gauge (scrape) | — | Node.js V8 heap used bytes |
+
+### 2. Operational Logging & Correlation ([`src/utils/logger.ts`](file:///d:/API-Infra/src/utils/logger.ts), [`src/middleware/core.ts`](file:///d:/API-Infra/src/middleware/core.ts))
+- Every request generates or sanitizes `X-Request-Id` and `X-Trace-Id` headers propagated downstream and upstream.
+- `requestLoggerMiddleware` emits structured single-line JSON including `requestId`, `traceId`, `method`, normalized `route`, `path`, `statusCode`, `durationMs`, `service`, `instanceId`, `subject`, `tenantId`, `shortCircuited`, and `aborted`.
+- `StructuredLogger` automatically redacts sensitive field names (`authorization`, `x-api-key`, `password`, `secret`, `token`, `cookie`, `set-cookie`) to `"[REDACTED]"`.
+
+### 3. Prometheus & Grafana Stack (Docker Compose)
+[`docker-compose.yml`](file:///d:/API-Infra/docker-compose.yml) runs three containers:
+- **Redis** (`redis:7.4-alpine`, port `6379`)
+- **Prometheus** (`prom/prometheus:v2.55.1`, port `9090`), configured via [`monitoring/prometheus/prometheus.yml`](file:///d:/API-Infra/monitoring/prometheus/prometheus.yml) with `5s` scrape interval targeting `gateway-a` (`host.docker.internal:8080`) and `gateway-b` (`host.docker.internal:8081`) at `/metrics`
+- **Grafana OSS** (`grafana/grafana-oss:11.3.1`, port `3000`), auto-provisioning the Prometheus datasource ([`monitoring/grafana/provisioning/datasources/prometheus.yml`](file:///d:/API-Infra/monitoring/grafana/provisioning/datasources/prometheus.yml)) and the **API Infrastructure - Gateway Observability** dashboard ([`monitoring/grafana/dashboards/api-gateway.json`](file:///d:/API-Infra/monitoring/grafana/dashboards/api-gateway.json)) with panels for Overview, Latency (`avg`/`p50`/`p95`/`p99`), Traffic Management, Cache & Redis, and Multi-Instance Comparison.
+
+```powershell
+# Start Redis, Prometheus (:9090), and Grafana (:3000)
+docker compose up -d
+docker compose ps
+
+# Start backend services + Gateway A (:8080) + Gateway B (:8081)
+npm run dev:services
+# In separate terminals:
+npm run dev:gateway
+$env:GATEWAY_PORT="8081"; npm run dev:gateway
+```
+
+Access UIs locally:
+- **Prometheus:** `http://127.0.0.1:9090` (Targets: `http://127.0.0.1:9090/targets`)
+- **Grafana:** `http://127.0.0.1:3000` (default credentials `admin` / `admin`, configurable via `GRAFANA_ADMIN_USER` and `GRAFANA_ADMIN_PASSWORD`; dashboard: *API Infrastructure -> API Infrastructure - Gateway Observability*)
+- **Gateway Metrics:** `http://127.0.0.1:8080/metrics` and `http://127.0.0.1:8081/metrics`
+
+### 4. Performance Benchmarking ([`scripts/benchmark.ts`](file:///d:/API-Infra/scripts/benchmark.ts))
+Run the reproducible TypeScript load benchmark with:
+```bash
+npm run benchmark
+```
+Methodology: runs in-process against an ephemeral `node:http` backend and `GatewayServer` instances using pooled HTTP keep-alive connections after a short warmup window. Measured baseline run (Windows local host, single Node process hosting client, gateways, and mock backend):
+
+| Scenario | Requests | Concurrency | RPS | Avg (ms) | p50 (ms) | p95 (ms) | p99 (ms) | Error % | Statuses | RSS (MB) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
+| 1. Direct Backend Baseline | 1500 | 20 | 8396.2 | 2.36 | 1.94 | 4.91 | 13.58 | 0% | 200:1500 | 126.3 |
+| 2. Single Gateway (Uncached) | 1500 | 20 | 3067 | 6.48 | 5.86 | 11.55 | 23.06 | 0% | 200:1500 | 197.2 |
+| 3. Two Gateways Round-Robin (Uncached) | 1500 | 20 | 3529.5 | 5.65 | 4.58 | 12.23 | 17.8 | 0% | 200:1500 | 253.6 |
+| 4a. Cache MISS Workload | 400 | 10 | 3941.3 | 2.51 | 2.13 | 4.34 | 8.55 | 0% | 200:400 | 253.6 |
+| 4b. Cache HIT Workload | 2000 | 20 | 3743.7 | 5.32 | 4.55 | 10.54 | 14.18 | 0% | 200:2000 | 255.3 |
+| 5. High Concurrency (c=50) | 2000 | 50 | 3573.3 | 13.9 | 11.74 | 25.39 | 37.68 | 0% | 200:2000 | 290.4 |
+| 6. Rate-Limited Traffic (cap=100, 50/s) | 500 | 20 | 5284.5 | 3.74 | 2.73 | 6.31 | 16.55 | 0% | 200:99, 429:401 | 290.6 |
+| 7. Upstream Latency (20ms delay) | 200 | 20 | 436.4 | 45.71 | 45.47 | 54.74 | 55.05 | 0% | 200:200 | 291.0 |
+| 8. Upstream Failure (503 + Retry/CB) | 150 | 10 | 4152.8 | 2.31 | 1.35 | 14.65 | 15.1 | 100% | 503:150 | 290.4 |
+
+*(Note: because the mock backend, client generator, and gateway run inside the same Node process, direct vs cached throughput reflects shared event-loop contention rather than separate host machines; rate-limit rejection and open-circuit fast-fail visibly short-circuit at ~4.1k–5.3k RPS without hitting upstream.)*
+
+---
+
 ## F. CS Fundamentals and System Design Mapping
 
 | Concept | Where It Is Used | Why It Is Used |
@@ -693,7 +771,8 @@ docker compose exec redis redis-cli KEYS "*"
 
 - **Runtime:** Node.js (`>=20.0.0`, verified on Node `v24.18.0`) using native `node:http`, `node:https`, `node:crypto`, `node:fs/promises`, `node:net`, `node:url`.
 - **Language:** TypeScript (`5.7.2`, strict mode with `noUncheckedIndexedAccess`, `NodeNext` ESM).
-- **Runtime Dependencies:** `redis` (`^6.4.0`, official Node.js Redis client for Section 4 distributed infrastructure; Sections 1–3 gateway/proxy/security core remain dependency-free).
+- **Runtime Dependencies:** `redis` (`^6.4.0`, official Node.js Redis client for Section 4 distributed infrastructure) and `prom-client` (`^15.1.3`, Prometheus exposition metrics for Section 5 observability; Sections 1–3 gateway/proxy/security core remain dependency-free).
+- **Observability Stack:** Prometheus (`prom/prometheus:v2.55.1`) and Grafana OSS (`grafana/grafana-oss:11.3.1`) via Docker Compose.
 - **Dev & Test Tooling:** `tsx` (`^4.19.2`), `vitest` (`^2.1.8`), `@types/node` (`^22.10.2`).
 
 ---
@@ -703,7 +782,16 @@ docker compose exec redis redis-cli KEYS "*"
 ```text
 API-Infra/
 ├── .env.example                        # Safe local environment variable template (copy to .env)
-├── docker-compose.yml                  # Pinned Redis 7.4 Alpine container + persistent volume
+├── docker-compose.yml                  # Redis 7.4, Prometheus v2.55.1 & Grafana OSS 11.3.1 stack
+├── monitoring/
+│   ├── prometheus/
+│   │   └── prometheus.yml              # 5s scrape config for Gateway A (:8080) & Gateway B (:8081)
+│   └── grafana/
+│       ├── provisioning/               # Auto-provisioned Prometheus datasource & dashboard provider
+│       └── dashboards/
+│           └── api-gateway.json        # Gateway Overview, Latency, Traffic, Cache/Redis & Multi-Instance panels
+├── scripts/
+│   └── benchmark.ts                    # Performance benchmark suite (`npm run benchmark`)
 ├── config/
 │   └── routes.json                     # Default server, security, service, and route configuration
 ├── services/
@@ -734,6 +822,8 @@ API-Infra/
 │   │   └── httpProxy.ts                # Streaming HttpProxyClient + connect timeout + abort handling
 │   ├── infra/
 │   │   └── redis.ts                    # Shared RedisClientManager lifecycle, health PING & state ops
+│   ├── observability/
+│   │   └── metrics.ts                  # Per-gateway Prometheus Registry, HTTP/component metrics & gauges
 │   ├── security/
 │   │   └── auth.ts                     # HS256 JWT verifier, SHA-256 API key verifier, RBAC
 │   ├── traffic/
@@ -758,6 +848,7 @@ API-Infra/
     │   ├── headers.test.ts             # Hop-by-hop stripping, Host, X-Forwarded-*, Via tests
     │   ├── healthChecker.test.ts       # Failure/recovery thresholds, timeouts, non-overlapping probes
     │   ├── loadBalancer.test.ts        # Round Robin, Least Connections, EWMA tie-breaking, active counts
+    │   ├── metrics.test.ts             # Prometheus exposition, HTTP/component counters, clamping, isolation
     │   ├── pipeline.test.ts            # Onion ordering, short-circuit, error propagation, double-next
     │   ├── redis.test.ts               # Redis disabled mode, lifecycle, ops, TTL, PING & reconnect cap
     │   ├── responseCache.test.ts       # LRU/TTL eviction, byte bounds, eligibility, tenant/identity keys
@@ -775,6 +866,7 @@ API-Infra/
         ├── healthAndLatency.test.ts    # Active health failover/recovery + live EWMA tie-breaking
         ├── loadBalancer.test.ts        # Multi-instance RR/LC routing, 503 failover, failure count cleanup
         ├── multiTenant.test.ts         # Verified tenantId, tenant rate/concurrency limits, cleanup
+        ├── observability.test.ts       # /metrics bypass, live metrics, JSON logging redaction, Prom/Grafana config alignment
         ├── rateLimit.test.ts           # Live 429 enforcement, RateLimit-*/Retry-After, backend bypass check
         ├── redis.test.ts               # Gateway startup/shutdown with Redis disabled, down & connected
         ├── responseCache.test.ts       # Live cache hits/misses, isolation, streaming capture, single-flight & SWR
@@ -848,6 +940,10 @@ npm run build
 | `GATEWAY_COORDINATION_LOCK_TTL_MS` | Distributed lock TTL (ms) | `10000` |
 | `GATEWAY_COORDINATION_WAIT_TIMEOUT_MS` | Max follower wait time for distributed lock (ms) | `3000` |
 | `GATEWAY_COORDINATION_RETRY_INTERVAL_MS` | Follower poll interval during lock wait (ms) | `25` |
+| `GATEWAY_METRICS_ENABLED` | Enable Prometheus `/metrics` endpoint | `true` |
+| `GATEWAY_METRICS_PATH` | Normalized internal metrics path | `/metrics` |
+| `GRAFANA_ADMIN_USER` | Grafana container admin username | `admin` |
+| `GRAFANA_ADMIN_PASSWORD` | Grafana container admin password | `admin` |
 
 ### Running Locally (Two Terminals)
 1. Start the five lightweight backend services (`:4001`–`:4005`):
@@ -908,7 +1004,8 @@ npx vitest run tests/integration  # Run real-HTTP integration tests only
 ```
 
 ### Verified Scenarios
-- **Unit Tests (15 files, 66 tests):**
+- **Unit Tests (16 files, 69 tests):**
+  - `metrics.test.ts`: Prometheus exposition output, HTTP/upstream/RL/LB/CB/retry/cache/Redis metrics, non-negative active-request gauge clamping, and multi-registry isolation.
   - `redis.test.ts`: Redis disabled mode, connect/disconnect lifecycle, `GET`/`SET`/`DELETE`/`EXISTS`/`EXPIRE`/`TTL`/`PING`/`EVAL`, connection failure cleanup, bounded reconnect strategy, and dedicated Pub/Sub reconnect/unsubscribe lifecycle.
   - `responseCache.test.ts`: Map + doubly linked list LRU access promotion & eviction, `maxEntries`, `maxTotalBytes`, `maxEntryBytes`, replacement byte accounting, TTL & SWR expiry, eligibility & tenant/identity/vary isolation, plus `RedisResponseCache` shared storage, SWR deadlines, invalidation & bypass behavior.
   - `singleFlight.test.ts`: Single-flight leader/follower coordination, isolated follower abort & timeout deadlines, SWR background refresh deduplication, shutdown cancellation, plus `DistributedLock` mutual exclusion, ownership Lua verification, and TTL expiration.
@@ -924,7 +1021,8 @@ npx vitest run tests/integration  # Run real-HTTP integration tests only
   - `config.test.ts`: `GATEWAY_*` and `REDIS_*` env overrides (including distributed backends and `GATEWAY_COORDINATION_*`), validation (`rateLimit`, `loadBalancing`, `ewmaAlpha`, `healthCheck`, `tenants`, `circuitBreaker`, `retry`, `cache`, `redis`, `coordination`), instance health toggle, deregistration.
   - `headers.test.ts`: Standard + `Connection`-nominated hop-by-hop stripping, spoofed `X-Auth-*`/`X-Tenant-Id` removal, `Host` preservation, `X-Forwarded-*`, `Via`, correlation IDs.
   - `pipeline.test.ts`: Onion execution order, short-circuiting with outer unwinding, error propagation, double-`next()` guard.
-- **Integration Tests (14 files, 46 controlled/live HTTP tests; 1 optional live-Redis test skipped when local Redis is stopped):**
+- **Integration Tests (15 files, 49 tests):**
+  - `observability.test.ts`: `/metrics` bypasses auth/rate-limiting/caching/backend, live recording across HTTP/LB/cache/RL/CB/retry/Redis errors, secret-free JSON logs with normalized `route`, and alignment with Prometheus/Grafana configs.
   - `distributed.test.ts`: Dual `GatewayServer` instances (A & B) sharing atomic Redis Token Bucket (concurrent burst, refill, tenant limits, `503` fail-closed outage), shared Redis Response Cache (A miss -> B hit, tenant isolation, SWR refresh, invalidation, `X-Cache: BYPASS` on Redis outage), distributed Single-Flight lock coordination & lock expiry recovery, Pub/Sub cache invalidation propagation, and loop-free authoritative config synchronization.
   - `redis.test.ts`: Gateway startup/shutdown with Redis disabled, unreachable Redis (`503` `/_gateway/health/redis` while `/_gateway/health` remains `200`), and connected Redis round-trip + graceful close.
   - `responseCache.test.ts`: Cache hit bypass of service admission/LB/EWMA/CB while honoring rate limits, tenant isolation & `Vary`, bypass on `private`/`Set-Cookie`/oversized/premature drop, chunked stream capture, concurrent single-flight + follower disconnect, SWR refresh, failed-refresh stale deadline, and `stop()` cleanup.
