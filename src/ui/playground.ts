@@ -8,6 +8,7 @@ export const GATEWAY_PLAYGROUND_HTML = `<!doctype html>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Distributed API Gateway — Interactive Console</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%2309090b'/%3E%3Crect x='2' y='2' width='60' height='60' rx='12' fill='none' stroke='%23fafafa' stroke-width='3'/%3E%3Ctext x='32' y='41' text-anchor='middle' font-family='ui-monospace,Menlo,Consolas,monospace' font-size='26' font-weight='800' fill='%23fafafa'%3EGW%3C/text%3E%3C/svg%3E" />
   <style>
     :root {
       --bg: #09090b;
