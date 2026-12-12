@@ -6,13 +6,38 @@ Modern backend systems typically split capabilities across specialized services 
 
 This project solves that problem by placing a single programmable traffic-management engine between external clients and internal backend services. Rather than implementing domain business logic, the repository focuses strictly on backend infrastructure: HTTP lifecycle management, composable middleware execution, concurrency control, reliability mechanisms, multi-instance Redis coordination, runtime observability, and reproducible multi-container deployment.
 
+### Feature Summary
+
+- Native HTTP/1.1 reverse proxy with streaming, backpressure, and keep-alive connection pooling.
+- HS256 JWT / API-key authentication, RBAC authorization, and tenant-aware Token Bucket rate limiting.
+- Round Robin and Least Connections load balancing with EWMA latency tracking and active health checks.
+- Per-instance circuit breakers, bounded retries, LRU response caching, Single-Flight, and Stale-While-Revalidate.
+- Redis-backed shared rate limiting, shared caching, distributed Single-Flight locks, and Pub/Sub coordination.
+- Prometheus `/metrics` instrumentation, structured JSON logs with redaction, and auto-provisioned Grafana dashboards.
+- Six-container Docker Compose deployment (`redis`, `backends`, `gateway-a`, `gateway-b`, `prometheus`, `grafana`).
+
+### Table of Contents
+
+- [Project Overview](#project-overview)
+- [Section 1 — Gateway Core Engine](#section-1--gateway-core-engine)
+- [Section 2 — Intelligent Traffic Management](#section-2--intelligent-traffic-management)
+- [Section 3 — Performance and Reliability Engine](#section-3--performance-and-reliability-engine)
+- [Section 4 — Distributed Infrastructure](#section-4--distributed-infrastructure)
+- [Section 5 — Observability and Production Engineering](#section-5--observability-and-production-engineering)
+- [Section 6 — Containerization and Complete Deployment](#section-6--containerization-and-complete-deployment)
+- [Project Structure and Configuration Reference](#project-structure-and-configuration-reference)
+- [Running and Testing the Project](#running-and-testing-the-project)
+- [Engineering Decisions and Trade-offs](#engineering-decisions-and-trade-offs)
+- [Known Limitations and Scope Boundaries](#known-limitations-and-scope-boundaries)
+- [API Demonstration](#api-demonstration)
+
 ## Project Overview
 
 ```mermaid
 flowchart TD
     Clients["External Clients\n(Browser / Mobile / API Consumers)"] -->|"HTTP Requests"| GwCluster
 
-    subgraph GwCluster["Gateway Cluster (Independent Stateless Instances)"]
+    subgraph GwCluster["Gateway Cluster (Independent Replicas: Shared Redis + Process-Local State)"]
         direction LR
         GwA["Gateway A (Port 8080)\nRouting, Auth, Rate Limiting,\nCaching, Retries & Load Balancing"]
         GwB["Gateway B (Port 8081)\nRouting, Auth, Rate Limiting,\nCaching, Retries & Load Balancing"]
@@ -35,14 +60,14 @@ flowchart TD
 
     subgraph Monitoring["Observability Stack"]
         direction LR
-        Prom["Prometheus (Port 9090)\nCollects /metrics every 5s"] -->|"Query Metrics"| Graf["Grafana OSS (Port 3000)\nLive Performance Dashboards"]
+        Graf["Grafana OSS (Port 3000)\nLive Performance Dashboards"] -->|"PromQL Queries"| Prom["Prometheus (Port 9090)\nCollects /metrics every 5s"]
     end
 
     Prom -->|"Scrape /metrics"| GwA
     Prom -->|"Scrape /metrics"| GwB
 ```
 
-The system was built incrementally across five engineering sections followed by full Docker Compose containerization:
+Both gateway replicas combine shared Redis-backed state (rate limits, response cache, distributed locks, Pub/Sub invalidation) with process-local state (circuit breakers, active health state, EWMA latency, active connection counters, and concurrency caps). The project was built across five engineering sections followed by containerization:
 
 1. **Section 1 — Gateway Core Engine:** Native HTTP/1.1 reverse proxy, pipeline, routing, registry, connection pooling, security, timeouts, and atomic reload.
 2. **Section 2 — Intelligent Traffic Management:** Token Bucket rate limiting, Round Robin and Least Connections load balancing, EWMA latency tracking, active health checks, multi-tenant isolation, and gateway/service admission control.
@@ -84,7 +109,7 @@ flowchart TD
         direction TB
         S1["1. Request Context\n(Request ID, Trace ID & Disconnect Signal)"] --> S2["2. Request Logger & Metrics\n(JSON Logs, Active & Total Counters)"]
         S2 --> S3["3. Error Handler\n(Unified 400-504 JSON Responses)"]
-        S3 --> S4["4. Internal Endpoints\n(/_gateway/health, /health/redis, /metrics)"]
+        S3 --> S4["4. Internal Endpoints\n(/_gateway/health, /_gateway/health/redis, /metrics)"]
         S4 --> S5["5. Gateway Capacity Check\n(Global Admission Limit -> 503)"]
         S5 --> S6["6. Route Resolution\n(Path Matching & Rewriting -> 404 / 405)"]
         S6 --> S7["7. Authentication & Authorization\n(JWT, API Key & RBAC -> 401 / 403)"]
@@ -93,7 +118,7 @@ flowchart TD
         S9 --> S10["10. Response Cache\n(LRU / Redis Cache, Single-Flight & SWR)"]
         S10 --> S11["11. Request Timeout\n(Per-Route / Service / Global Deadline -> 504)"]
         S11 --> S12["12. Custom Route Middleware\n(Optional Extension Hooks)"]
-        S12 --> S13["13. Upstream Forwarding Handler\n(Service Cap, Circuit Breaker, Retry, LB & Proxy)"]
+        S12 --> S13["13. Upstream Forwarding Loop\n(Service Cap -> Eligible LB Selection -> Proxy)"]
     end
 
     S4 -.->|"Immediate Return"| OutInternal["Health JSON or Prometheus Metrics"]
@@ -107,14 +132,14 @@ flowchart TD
     S8 --> CompRL["Rate Limiter\n(Local or Redis Token Bucket)"]
     S9 --> CompTenant["Tenant Limiter\n(In-Flight Isolation)"]
     S10 --> CompCache["Response Cache\n(LRU + Single-Flight + SWR)"]
-    S13 --> CompAdm
-    S13 --> CompRetry["Retry Policy\n(Backoff + Jitter)"]
-    S13 --> CompLB["Load Balancer\n(Round Robin / Least Connections + EWMA)"]
-    S13 --> CompProxy["Upstream Proxy\n(Streaming + Backpressure)"]
-
-    CompLB --> CompCB["Circuit Breaker\n(CLOSED / OPEN / HALF_OPEN)"]
-    CompLB --> CompReg["Service Registry\n(Healthy Instance List)"]
+    S13 -->|"1. Reserve service slot"| CompAdm
+    S13 -->|"2. Select eligible instance"| CompLB["Load Balancer\n(Round Robin / Least Connections + EWMA)"]
+    CompCB["Circuit Breaker\n(Determines Instance Eligibility)"] -->|"Filters OPEN / caps HALF_OPEN"| CompLB
+    CompReg["Service Registry\n(Healthy Instance List)"] -->|"Supplies healthy instances"| CompLB
     CompHealth["Active Health Checker\n(Periodic /health Probes)"] -.->|"Updates Healthy Flags"| CompReg
+    CompLB -->|"3. Forward selected instance"| CompProxy["Upstream Proxy\n(Streaming + Backpressure)"]
+    CompProxy -->|"On retryable failure"| CompRetry["Retry Policy\n(Backoff + Jitter, releases slots first)"]
+    CompRetry -.->|"Next attempt"| S13
     CompProxy --> Pool["Keep-Alive Connection Pool\n(Reusable HTTP Sockets)"]
 
     Pool --> B1["User Service\n(:4001)"]
@@ -372,7 +397,9 @@ Calling `invalidateCache(cacheKey)` removes local and Redis cache entries and pu
 
 ### 6. Configuration Synchronization
 
-Calling `reloadConfig()` or `reloadFromSource()` validates and applies the config locally, then publishes `{ type: "config_reload", originId, version, configHash }` on `api-infra:config:reload`. Peer replicas ignore self-originated or already-applied `configHash` notices, serialize reloads from their shared authoritative `configLoader` source, and apply with `{ broadcast: false }` to prevent reload loops—without ever transmitting secrets or inline credentials over Pub/Sub.
+Calling `reloadConfig()` or `reloadFromSource()` validates and applies the config locally, then publishes `{ type: "config_reload", originId, version, configHash }` on `api-infra:config:reload`. Peer replicas ignore self-originated or already-applied `configHash` notices, serialize reloads via `configLoader`, and apply with `{ broadcast: false }` to prevent reload loops—without transmitting secrets over Pub/Sub.
+
+In the default `docker-compose.yml` setup, `Dockerfile` copies `config/routes.json` into each container image rather than mounting a shared host volume, so editing a file on the host does not automatically update running containers unless a shared config file is explicitly bind-mounted into both replicas (for example, `./config/routes.json:/app/config/routes.json:ro`) or replicas run locally against the same file.
 
 ### Local Versus Distributed State Boundary
 
@@ -436,9 +463,9 @@ Section 5 instruments the gateway for real-time monitoring, correlation, visuali
 
 `scripts/benchmark.ts` (`npm run benchmark`) executes an in-process Node.js load suite using pooled keep-alive clients against an ephemeral `node:http` backend and `GatewayServer` instances within the same Node process (not against the multi-container Docker Compose deployment). Because client, gateway, and mock backend share one process event loop, results illustrate relative overhead, cache hits, rate-limit rejection throughput, and circuit-breaker fast-fail behavior rather than production cross-host capacity.
 
-Measured baseline run observed on Windows (`Node v24.18.0`, single-process harness):
+Measured baseline run observed on Windows (`Node v24.18.0`, single-process harness). `Unexpected Error %` tracks `5xx` and network errors; in Scenario 6, expected HTTP `429` rate-limit rejections (`401` of `500` requests) are excluded from unexpected errors, while Scenario 8 deliberately injects upstream `503` responses:
 
-| Scenario | Requests | Concurrency | RPS | Avg (ms) | p50 (ms) | p95 (ms) | p99 (ms) | Error % | Statuses | RSS (MB) |
+| Scenario | Requests | Concurrency | RPS | Avg (ms) | p50 (ms) | p95 (ms) | p99 (ms) | Unexpected Error % | Statuses | RSS (MB) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|
 | 1. Direct Backend Baseline | 1500 | 20 | 8396.2 | 2.36 | 1.94 | 4.91 | 13.58 | 0% | 200:1500 | 126.3 |
 | 2. Single Gateway (Uncached) | 1500 | 20 | 3067.0 | 6.48 | 5.86 | 11.55 | 23.06 | 0% | 200:1500 | 197.2 |
@@ -761,9 +788,9 @@ Verified automated coverage (`16` unit test files, `70` tests; `15` integration 
 | Rate limiting | Token Bucket (lazy local + Redis Lua `TIME`) | Handles controlled bursts cleanly without per-key timers or cross-host clock skew; trades strict sliding-window logs for constant memory and atomic `EVAL`. |
 | Load balancing | Round Robin & Least Connections + EWMA tie-break | Uniform and active-load distribution with single-scalar latency preference; omits complex weighted rings not needed for homogeneous pools. |
 | Caching | Manual `Map` + doubly linked list LRU with TTL & SWR | Predictable `O(1)` lookup/eviction and strict byte limits with zero third-party cache dependencies. |
-| Distributed state | Single-node Redis + Lua + `DistributedLock` + Pub/Sub | Enforces global quotas, shared cache, and cross-instance stampede locks atomically across stateless replicas. |
-| Config synchronization | Pub/Sub hash notifications + local `configLoader` | Prevents reload loops and avoids publishing secrets over Pub/Sub, requiring replicas to share an authoritative config source. |
-| Observability | `prom-client` `/metrics`, Prometheus, Grafana OSS, JSON logs | Production-grade pull metrics and pre-provisioned dashboards without heavier tracing collectors or log shippers. |
+| Distributed state | Single-node Redis + Lua + `DistributedLock` + Pub/Sub | Enforces global quotas, shared cache, and cross-instance stampede locks atomically across independent gateway replicas. |
+| Config synchronization | Pub/Sub hash notifications + local `configLoader` | Prevents reload loops and avoids publishing secrets over Pub/Sub; requires replicas to mount or read a shared config file for live multi-container updates. |
+| Observability | `prom-client` `/metrics`, Prometheus, Grafana OSS, JSON logs | Production-oriented pull metrics and pre-provisioned dashboards without heavier tracing collectors or log shippers. |
 | Deployment | 6-container Docker Compose sharing one app image | Single-command multi-instance + monitoring startup without Kubernetes operational overhead. |
 
 ## Known Limitations and Scope Boundaries
@@ -771,7 +798,7 @@ Verified automated coverage (`16` unit test files, `70` tests; `15` integration 
 - **JWT Signing:** Supports symmetric `HS256` tokens only; asymmetric `RS256` and remote JWKS discovery are not implemented.
 - **Process-Local Reliability & Capacity State:** Circuit-breaker states, active health-check states, EWMA estimates, `activeConnections`, gateway/service admission caps, and per-tenant concurrency limits remain local to each gateway instance rather than synchronized via Redis.
 - **Single-Node Redis & Pub/Sub:** Assumes a single Redis node (no Redis Cluster or Sentinel); if a gateway disconnects from Pub/Sub and misses a cache invalidation event, local entries expire via their TTL.
-- **Shared Configuration Source:** Cross-instance config synchronization expects each replica to read from the same authoritative JSON config path (`GATEWAY_CONFIG`); no PostgreSQL or database-backed config plane exists.
+- **Shared Configuration Source:** Cross-instance config synchronization expects replicas to read from a shared file (`GATEWAY_CONFIG`); inside the default Docker Compose containers each image bakes its own `/app/config/routes.json` copy unless bind-mounted, and no PostgreSQL config plane exists.
 - **Retry & Cache Restrictions:** Retries cover bodyless `GET`, `HEAD`, `OPTIONS`, `PUT`, and `DELETE` requests only (`POST`/`PATCH` and streamed bodies are never retried), providing bounded at-least-once rather than exactly-once execution. Response caching buffers eligible `200` `GET` bodies up to `maxEntryBytes` (`262144` bytes default) without RFC `304`/`ETag` conditional revalidation.
 - **Intentionally Excluded Components:** No Sliding Window / Fixed Window / Leaky Bucket / GCRA rate limiters, Weighted or Consistent-Hashing load balancers, Deficit Round Robin / WFQ schedulers, Kubernetes manifests, Loki, Jaeger, Alertmanager, or OpenTelemetry collectors.
 
@@ -789,7 +816,31 @@ Invoke-RestMethod http://127.0.0.1:8080/api/users/101
 
 Gateway A forwards the request over its keep-alive pool and returns the JSON payload for Alice (`id: "101"`) along with `X-Request-Id`, `X-Trace-Id`, and `RateLimit-*` headers.
 
-### Demo 2 — Shared Cache Across Gateway A and Gateway B
+### Demo 2 — Authentication (`401` vs Authenticated Request)
+
+`orders-api` (`/api/orders`) enforces `auth` (`jwt` or `apiKey` with role `customer` or `admin`). Without credentials it returns `401 Unauthorized`; passing the configured dev API key succeeds:
+
+```powershell
+# Missing credentials -> 401 Unauthorized
+curl.exe -i http://127.0.0.1:8080/api/orders
+
+# Valid API key -> 200 OK from order-service
+curl.exe -i -H "X-API-Key: dev-service-key-1" http://127.0.0.1:8080/api/orders
+```
+
+### Demo 3 — Rate-Limiting Headers and `429` Rejection
+
+`payments-api` (`/api/payments/charge`) configures a route-level bucket (`capacity: 10`, `refillRate: 2`, `strategy: "apiKey"`). Repeating calls across Gateway A and Gateway B decrements `RateLimit-Remaining` until `429 Too Many Requests` + `Retry-After` is returned:
+
+```powershell
+1..12 | ForEach-Object {
+  $url = if ($_ % 2 -eq 1) { "http://127.0.0.1:8080/api/payments/charge" } else { "http://127.0.0.1:8081/api/payments/charge" }
+  $resp = curl.exe -s -o NUL -w "%{http_code}" -X POST -H "X-API-Key: dev-service-key-1" -H "Content-Type: application/json" -d "{`"orderId`":`"ord-1`",`"amount`":50}" $url
+  Write-Output "Request $_ -> HTTP $resp"
+}
+```
+
+### Demo 4 — Shared Cache Across Gateway A and Gateway B
 
 Forwards `GET /api/inventory/sku-1` (`inventory-api`, `ttlMs: 5000`, `swrEnabled: true`, `staleWhileRevalidateMs: 10000`, `scope: "public"`, `backend: "redis"` in Compose) to `inventory-service` (`/inventory/sku-1`):
 
@@ -802,3 +853,15 @@ Forwards `GET /api/inventory/sku-1` (`inventory-api`, `ttlMs: 5000`, `swrEnabled
 ```
 
 On the initial request within the 5-second fresh TTL, Gateway A returns `X-Cache: MISS` and writes the response into Redis; Gateway B immediately serves the second request from Redis with `X-Cache: HIT` without contacting `inventory-service`.
+
+### Demo 5 — Observability (`/metrics` and Prometheus Targets)
+
+Inspect raw Prometheus metrics on Gateway A and verify Prometheus is scraping both replicas (`gateway-a:8080` and `gateway-b:8081`):
+
+```powershell
+# Inspect exposed Prometheus metric families on Gateway A
+(Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8080/metrics).Content -split "`n" | Select-Object -First 25
+
+# Inspect active Prometheus scrape targets
+Invoke-RestMethod http://127.0.0.1:9090/api/v1/targets | ConvertTo-Json -Depth 4
+```
