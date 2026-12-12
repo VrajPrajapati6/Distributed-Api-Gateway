@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import type { IncomingHttpHeaders, IncomingMessage, ServerResponse } from 'node:http';
-import type { CacheConfig, GatewayConfig, RouteCacheConfig } from '../config/types.js';
+import type { GatewayConfig, CacheConfig, RouteCacheConfig } from '../config/types.js';
 import type { RequestContext } from '../core/context.js';
 import {
+  BadGatewayError,
   ClientAbortedError,
   GatewayError,
   GatewayTimeoutError,
@@ -34,8 +35,10 @@ import {
   isRequestRetryable,
   isRetryableError,
   RETRYABLE_UPSTREAM_STATUSES,
+  RetryableUpstreamStatusError,
   waitForBackoff,
 } from '../traffic/retry.js';
+import type { GatewayMetrics, UpstreamErrorCategory } from '../observability/metrics.js';
 import {
   sleepWithAbort,
   type DistributedLock,
@@ -65,21 +68,40 @@ export function requestContextMiddleware(): Middleware {
   };
 }
 
-/** Outermost completion logger; runs around errorHandler to record final HTTP status. */
-export function requestLoggerMiddleware(logger: Logger): Middleware {
+/** Outermost completion logger; runs around errorHandler to record final HTTP status and HTTP metrics. */
+export function requestLoggerMiddleware(
+  logger: Logger,
+  metrics?: GatewayMetrics,
+  getConfig?: () => GatewayConfig
+): Middleware {
   return {
     name: 'requestLogger',
     async handle(ctx, next) {
+      const cfg = getConfig?.();
+      const metricsEnabled = cfg?.observability?.metricsEnabled !== false;
+      const metricsPath = cfg?.observability?.metricsPath ?? '/metrics';
+      const isMetricsEndpoint = Boolean(metrics && metricsEnabled && ctx.method === 'GET' && ctx.url.pathname === metricsPath);
+
+      if (metrics && !isMetricsEndpoint) {
+        metrics.incActiveRequests();
+      }
       try {
         await next();
       } finally {
+        const durationMs = ctx.elapsedMs();
+        const route = ctx.route?.config.id ?? (ctx.state.get('internalRoute') as string | undefined) ?? 'unmatched';
+        if (metrics && !isMetricsEndpoint) {
+          metrics.decActiveRequests();
+          metrics.recordHttpRequest(ctx.method, route, ctx.res.statusCode, durationMs);
+        }
         const fields = {
           requestId: ctx.requestId,
           traceId: ctx.traceId,
           method: ctx.method,
+          route,
           path: ctx.url.pathname,
           statusCode: ctx.res.statusCode,
-          durationMs: Number(ctx.elapsedMs().toFixed(2)),
+          durationMs: Number(durationMs.toFixed(2)),
           service: ctx.upstream?.serviceName,
           instanceId: ctx.upstream?.id,
           subject: ctx.identity?.subject,
@@ -211,7 +233,8 @@ export function authMiddleware(getConfig: () => GatewayConfig): Middleware {
 export function rateLimitMiddleware(
   getConfig: () => GatewayConfig,
   limiter: TokenBucketLimiter,
-  redisLimiter?: RedisTokenBucketLimiter
+  redisLimiter?: RedisTokenBucketLimiter,
+  metrics?: GatewayMetrics
 ): Middleware {
   return {
     name: 'rateLimit',
@@ -235,10 +258,16 @@ export function rateLimitMiddleware(
       let decision: RateLimitDecision;
       if (backend === 'redis') {
         if (!redisLimiter) {
+          metrics?.recordRateLimitDecision(policy.strategy, backend, 'error');
           throw new ServiceUnavailableError('Distributed rate limiter is not configured');
         }
         const redisKey = buildRedisRateLimitKey(ctx, policy.strategy, scopePrefix);
-        decision = await redisLimiter.consume(redisKey, policy, cfg.rateLimit?.redisTimeoutMs);
+        try {
+          decision = await redisLimiter.consume(redisKey, policy, cfg.rateLimit?.redisTimeoutMs);
+        } catch (err) {
+          metrics?.recordRateLimitDecision(policy.strategy, backend, 'error');
+          throw err;
+        }
       } else {
         const key = buildRateLimitKey(ctx, policy.strategy, scopePrefix);
         decision = limiter.consume(key, policy);
@@ -250,6 +279,7 @@ export function rateLimitMiddleware(
       }
 
       if (!decision.allowed) {
+        metrics?.recordRateLimitDecision(policy.strategy, backend, 'rejected');
         throw new TooManyRequestsError(decision.retryAfterSeconds, 'Rate limit exceeded', {
           strategy: policy.strategy,
           backend,
@@ -258,6 +288,7 @@ export function rateLimitMiddleware(
         });
       }
 
+      metrics?.recordRateLimitDecision(policy.strategy, backend, 'allowed');
       await next();
     },
   };
@@ -373,6 +404,7 @@ export interface UpstreamExecutionDeps {
   getConfig: () => GatewayConfig;
   admission?: AdmissionController;
   circuitBreaker?: CircuitBreaker;
+  metrics?: GatewayMetrics;
 }
 
 export interface CacheStoreBackend {
@@ -392,7 +424,7 @@ export function responseCacheMiddleware(
     logger?: Logger;
   }
 ): Middleware {
-  const { cache, redisCache, singleFlight, distributedLock, logger, getConfig, selector } = deps;
+  const { cache, redisCache, singleFlight, distributedLock, logger, getConfig, selector, metrics } = deps;
 
   return {
     name: 'responseCache',
@@ -404,6 +436,7 @@ export function responseCacheMiddleware(
         return;
       }
 
+      const routeLabel = ctx.route.config.id;
       const cacheKey = buildCacheKey(ctx, routeCfg);
       if (!cacheKey) {
         await next();
@@ -414,6 +447,7 @@ export function responseCacheMiddleware(
       const useRedis = backend === 'redis';
       const store: CacheStoreBackend | undefined = useRedis ? redisCache : cache;
       if (!store) {
+        metrics?.recordCacheLookup(routeLabel, backend, 'bypass');
         if (!ctx.res.headersSent) ctx.res.setHeader('X-Cache', 'BYPASS');
         await next();
         return;
@@ -421,17 +455,20 @@ export function responseCacheMiddleware(
 
       const initial = await store.get(cacheKey);
       if (initial.status === 'fresh') {
+        metrics?.recordCacheLookup(routeLabel, backend, 'hit');
         writeCachedResponse(ctx, initial.entry, 'HIT');
         return;
       }
 
       if (initial.status === 'stale') {
+        metrics?.recordCacheLookup(routeLabel, backend, 'stale');
         writeCachedResponse(ctx, initial.entry, 'STALE');
         scheduleBackgroundRefresh(ctx, deps, store, singleFlight, cacheKey, cfg.cache, routeCfg, useRedis);
         return;
       }
 
       if (initial.bypassCache) {
+        metrics?.recordCacheLookup(routeLabel, backend, 'bypass');
         if (!ctx.res.headersSent) ctx.res.setHeader('X-Cache', 'BYPASS');
         await next();
         return;
@@ -444,6 +481,7 @@ export function responseCacheMiddleware(
       };
 
       const runUpstreamMiss = async () => {
+        metrics?.recordCacheLookup(routeLabel, backend, 'miss');
         ctx.responseCapture = createCaptureSink(store, cacheKey, cfg.cache, routeCfg);
         if (!ctx.res.headersSent) ctx.res.setHeader('X-Cache', 'MISS');
         try {
@@ -488,15 +526,18 @@ export function responseCacheMiddleware(
         await flight.wait();
         const afterWait = await store.get(cacheKey);
         if (afterWait.status === 'fresh') {
+          metrics?.recordCacheLookup(routeLabel, backend, 'hit');
           writeCachedResponse(ctx, afterWait.entry, 'HIT');
           return;
         }
         if (afterWait.status === 'stale') {
+          metrics?.recordCacheLookup(routeLabel, backend, 'stale');
           writeCachedResponse(ctx, afterWait.entry, 'STALE');
           scheduleBackgroundRefresh(ctx, deps, store, singleFlight, cacheKey, cfg.cache, routeCfg, useRedis);
           return;
         }
         if (afterWait.bypassCache) {
+          metrics?.recordCacheLookup(routeLabel, backend, 'bypass');
           if (!ctx.res.headersSent) ctx.res.setHeader('X-Cache', 'BYPASS');
           await next();
           return;
@@ -526,6 +567,8 @@ async function coordinateDistributedMiss(params: {
   logger?: Logger;
 }): Promise<void> {
   const { ctx, next, store, cacheKey, routeCfg, deps, useRedis, distributedLock, getRemainingTimeoutMs, runUpstreamMiss, logger } = params;
+  const routeLabel = ctx.route!.config.id;
+  const backend = useRedis ? 'redis' : 'local';
   const cfg = deps.getConfig();
   const lockTtlMs = cfg.coordination?.lockTtlMs ?? 10_000;
   const waitTimeoutMs = cfg.coordination?.waitTimeoutMs ?? 3_000;
@@ -556,15 +599,18 @@ async function coordinateDistributedMiss(params: {
       try {
         const doubleCheck = await store.get(cacheKey);
         if (doubleCheck.status === 'fresh') {
+          deps.metrics?.recordCacheLookup(routeLabel, backend, 'hit');
           writeCachedResponse(ctx, doubleCheck.entry, 'HIT');
           return;
         }
         if (doubleCheck.status === 'stale') {
+          deps.metrics?.recordCacheLookup(routeLabel, backend, 'stale');
           writeCachedResponse(ctx, doubleCheck.entry, 'STALE');
           scheduleBackgroundRefresh(ctx, deps, store, deps.singleFlight, cacheKey, cfg.cache, routeCfg, useRedis);
           return;
         }
         if (doubleCheck.bypassCache) {
+          deps.metrics?.recordCacheLookup(routeLabel, backend, 'bypass');
           if (!ctx.res.headersSent) ctx.res.setHeader('X-Cache', 'BYPASS');
           await next();
           return;
@@ -587,15 +633,18 @@ async function coordinateDistributedMiss(params: {
 
     const afterWait = await store.get(cacheKey);
     if (afterWait.status === 'fresh') {
+      deps.metrics?.recordCacheLookup(routeLabel, backend, 'hit');
       writeCachedResponse(ctx, afterWait.entry, 'HIT');
       return;
     }
     if (afterWait.status === 'stale') {
+      deps.metrics?.recordCacheLookup(routeLabel, backend, 'stale');
       writeCachedResponse(ctx, afterWait.entry, 'STALE');
       scheduleBackgroundRefresh(ctx, deps, store, deps.singleFlight, cacheKey, cfg.cache, routeCfg, useRedis);
       return;
     }
     if (afterWait.bypassCache) {
+      deps.metrics?.recordCacheLookup(routeLabel, backend, 'bypass');
       if (!ctx.res.headersSent) ctx.res.setHeader('X-Cache', 'BYPASS');
       await next();
       return;
@@ -609,9 +658,10 @@ export function proxyHandlerMiddleware(
   selector: UpstreamSelector,
   getConfig: () => GatewayConfig,
   admission?: AdmissionController,
-  circuitBreaker?: CircuitBreaker
+  circuitBreaker?: CircuitBreaker,
+  metrics?: GatewayMetrics
 ): Middleware {
-  const deps: UpstreamExecutionDeps = { transport, selector, getConfig, admission, circuitBreaker };
+  const deps: UpstreamExecutionDeps = { transport, selector, getConfig, admission, circuitBreaker, metrics };
   return {
     name: 'proxyHandler',
     async handle(ctx) {
@@ -630,7 +680,7 @@ export async function executeUpstreamAttempts(
     throw new ServiceUnavailableError('No upstream route resolved for request');
   }
 
-  const { transport, selector, getConfig, admission, circuitBreaker } = deps;
+  const { transport, selector, getConfig, admission, circuitBreaker, metrics } = deps;
   const cfg = getConfig();
   const serviceName = ctx.route.config.service;
   const service = selector.getService(serviceName);
@@ -647,7 +697,14 @@ export async function executeUpstreamAttempts(
       throw toAbortError(ctx.abortController.signal.reason);
     }
 
+    if (attempt > 0) {
+      metrics?.recordRetryOutcome(serviceName, 'retry');
+    }
+
     if (admission && serviceLimit !== undefined && !admission.tryAcquireService(serviceName, serviceLimit)) {
+      if (attempt > 0) {
+        metrics?.recordRetryOutcome(serviceName, 'exhausted');
+      }
       throw new ServiceUnavailableError(`Service "${serviceName}" concurrent request capacity exceeded`, {
         serviceName,
         maxConcurrentRequests: serviceLimit,
@@ -665,8 +722,8 @@ export async function executeUpstreamAttempts(
       triedIds.add(instance.id);
 
       let instanceReleased = false;
+      const startedAt = performance.now();
       try {
-        const startedAt = performance.now();
         await transport.forward(ctx, {
           target: instance,
           upstreamPath: ctx.upstreamPath,
@@ -678,19 +735,34 @@ export async function executeUpstreamAttempts(
           skipDownstreamResponse: options?.skipDownstreamResponse,
         });
 
+        const upstreamDurationMs = performance.now() - startedAt;
+        metrics?.recordUpstreamDuration(serviceName, instance.id, upstreamDurationMs);
+
         if ((ctx.upstreamStatusCode ?? 200) >= 500) {
           circuitBreaker?.recordFailure(instance);
+          metrics?.recordUpstreamError(serviceName, instance.id, 'upstream_5xx');
+          if (attempt > 0) {
+            metrics?.recordRetryOutcome(serviceName, 'exhausted');
+          }
         } else {
           circuitBreaker?.recordSuccess(instance);
-          selector.recordLatency?.(instance, performance.now() - startedAt);
+          selector.recordLatency?.(instance, upstreamDurationMs);
+          if (attempt > 0) {
+            metrics?.recordRetryOutcome(serviceName, 'success');
+          }
         }
         return;
       } catch (err) {
+        metrics?.recordUpstreamDuration(serviceName, instance.id, performance.now() - startedAt);
+        metrics?.recordUpstreamError(serviceName, instance.id, classifyUpstreamError(err));
         if (!(err instanceof ClientAbortedError)) {
           circuitBreaker?.recordFailure(instance);
         }
         const headersCommitted = !options?.skipDownstreamResponse && ctx.res.headersSent;
         if (!hasRemainingRetries || headersCommitted || ctx.abortController.signal.aborted || !isRetryableError(err)) {
+          if (attempt > 0) {
+            metrics?.recordRetryOutcome(serviceName, 'exhausted');
+          }
           throw err;
         }
         shouldBackoff = true;
@@ -854,3 +926,13 @@ const toAbortError = (reason: unknown): Error =>
   reason instanceof GatewayTimeoutError || reason instanceof ClientAbortedError
     ? reason
     : new ClientAbortedError('Request aborted', reason);
+
+function classifyUpstreamError(err: unknown): UpstreamErrorCategory {
+  if (err instanceof RetryableUpstreamStatusError) return 'upstream_5xx';
+  if (err instanceof GatewayTimeoutError) return 'timeout';
+  if (err instanceof ClientAbortedError) return 'client_aborted';
+  if (err instanceof BadGatewayError) {
+    return err.message.toLowerCase().includes('stream') ? 'stream_error' : 'connection_error';
+  }
+  return 'other';
+}

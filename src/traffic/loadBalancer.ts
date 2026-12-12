@@ -8,6 +8,7 @@ import type { CircuitBreaker } from './circuitBreaker.js';
 export class LoadBalancer implements UpstreamSelector {
   private readonly rrIndex = new Map<string, number>();
   private readonly activeProbes = new WeakSet<RequestContext>();
+  private onSelect?: (instance: UpstreamInstance, strategy: LoadBalancingStrategy) => void;
 
   constructor(
     private readonly registry: StaticServiceRegistry,
@@ -15,6 +16,10 @@ export class LoadBalancer implements UpstreamSelector {
     private readonly getEwmaAlpha: () => number = () => 0.3,
     private readonly circuitBreaker?: CircuitBreaker
   ) {}
+
+  setOnSelect(hook?: (instance: UpstreamInstance, strategy: LoadBalancingStrategy) => void): void {
+    this.onSelect = hook;
+  }
 
   getService(serviceName: string): RegisteredService | undefined {
     return this.registry.getService(serviceName);
@@ -49,6 +54,7 @@ export class LoadBalancer implements UpstreamSelector {
     const isProbe = this.circuitBreaker?.acquire(selected) ?? false;
     if (isProbe && ctx) this.activeProbes.add(ctx);
     selected.activeConnections += 1;
+    this.onSelect?.(selected, strategy);
     return selected;
   }
 

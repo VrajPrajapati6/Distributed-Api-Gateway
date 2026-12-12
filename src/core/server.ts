@@ -36,6 +36,7 @@ import { DistributedLock, SingleFlightCoordinator } from '../traffic/singleFligh
 import { TenantConcurrencyLimiter } from '../traffic/tenantLimiter.js';
 import { RedisTokenBucketLimiter, TokenBucketLimiter } from '../traffic/tokenBucket.js';
 import { RedisClientManager } from '../infra/redis.js';
+import { GatewayMetrics } from '../observability/metrics.js';
 import { StructuredLogger, type Logger } from '../utils/logger.js';
 
 export const CONFIG_RELOAD_CHANNEL = 'api-infra:config:reload';
@@ -59,6 +60,7 @@ export interface GatewayServerOptions {
   singleFlight?: SingleFlightCoordinator;
   distributedLock?: DistributedLock;
   redis?: RedisClientManager;
+  metrics?: GatewayMetrics;
   routeStageMiddlewares?: MiddlewareInput[];
 }
 
@@ -86,6 +88,7 @@ export class GatewayServer {
   readonly singleFlight: SingleFlightCoordinator;
   readonly distributedLock: DistributedLock;
   readonly redis: RedisClientManager;
+  readonly metrics: GatewayMetrics;
   readonly pipeline: PipelineEngine;
 
   private readonly server: http.Server;
@@ -123,15 +126,48 @@ export class GatewayServer {
     this.redisRateLimiter = options.redisRateLimiter ?? new RedisTokenBucketLimiter(this.redis);
     this.redisCache = options.redisCache ?? new RedisResponseCache(this.redis, this.logger, () => this.activeConfig.cache);
     this.distributedLock = options.distributedLock ?? new DistributedLock(this.redis);
+    this.metrics = options.metrics ?? new GatewayMetrics({
+      getInstances: () =>
+        this.registry.listServices().flatMap((svc) =>
+          svc.instances.map((inst) => ({
+            serviceName: inst.serviceName,
+            id: inst.id,
+            activeConnections: inst.activeConnections,
+            circuitState: this.circuitBreaker.getState(inst),
+          }))
+        ),
+      getRedisConnected: () => this.redis.getStatus().connected,
+    });
+
+    this.circuitBreaker.setOnTransition((inst, from, to) => {
+      this.metrics.recordCircuitTransition(inst.serviceName, inst.id, from, to);
+    });
+    this.loadBalancer.setOnSelect((inst, strategy) => {
+      this.metrics.recordLoadBalancerSelection(inst.serviceName, inst.id, strategy);
+    });
+    this.redis.setOnOperation((operation, durationMs, errored) => {
+      this.metrics.recordRedisOperation(operation, durationMs, errored);
+    });
 
     this.pipeline = new PipelineEngine()
       .use(requestContextMiddleware())
-      .use(requestLoggerMiddleware(this.logger))
+      .use(requestLoggerMiddleware(this.logger, this.metrics, getConfig))
       .use(errorHandlerMiddleware(this.logger))
       .use({
         name: 'gatewayHealth',
         handle: async (ctx, next) => {
+          const metricsEnabled = this.activeConfig.observability?.metricsEnabled !== false;
+          const metricsPath = this.activeConfig.observability?.metricsPath ?? '/metrics';
+          if (metricsEnabled && ctx.method === 'GET' && ctx.url.pathname === metricsPath) {
+            ctx.state.set('internalRoute', '_metrics');
+            ctx.shortCircuited = true;
+            const body = await this.metrics.renderMetrics();
+            ctx.res.writeHead(200, { 'Content-Type': this.metrics.contentType });
+            ctx.res.end(body);
+            return;
+          }
           if (ctx.method === 'GET' && ctx.url.pathname === '/_gateway/health') {
+            ctx.state.set('internalRoute', '_gateway_health');
             ctx.res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
             ctx.res.end(JSON.stringify({
               status: 'ok',
@@ -144,6 +180,7 @@ export class GatewayServer {
             return;
           }
           if (ctx.method === 'GET' && ctx.url.pathname === '/_gateway/health/redis') {
+            ctx.state.set('internalRoute', '_gateway_health_redis');
             const redisHealth = await this.redis.checkHealth();
             const statusCode = !redisHealth.enabled || redisHealth.connected ? 200 : 503;
             ctx.res.writeHead(statusCode, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -160,7 +197,7 @@ export class GatewayServer {
       .use(gatewayAdmissionMiddleware(getConfig, this.admissionController))
       .use(routeResolverMiddleware(this.router))
       .use(authMiddleware(getConfig))
-      .use(rateLimitMiddleware(getConfig, this.rateLimiter, this.redisRateLimiter))
+      .use(rateLimitMiddleware(getConfig, this.rateLimiter, this.redisRateLimiter, this.metrics))
       .use(tenantConcurrencyMiddleware(getConfig, this.tenantLimiter))
       .use(responseCacheMiddleware({
         cache: this.responseCache,
@@ -173,11 +210,12 @@ export class GatewayServer {
         getConfig,
         admission: this.admissionController,
         circuitBreaker: this.circuitBreaker,
+        metrics: this.metrics,
       }))
       .use(timeoutMiddleware(getConfig, this.loadBalancer));
 
     for (const custom of options.routeStageMiddlewares ?? []) this.pipeline.use(custom);
-    this.pipeline.use(proxyHandlerMiddleware(this.transport, this.loadBalancer, getConfig, this.admissionController, this.circuitBreaker));
+    this.pipeline.use(proxyHandlerMiddleware(this.transport, this.loadBalancer, getConfig, this.admissionController, this.circuitBreaker, this.metrics));
 
     this.server = http.createServer((req, res) => {
       const task = this.handleRequest(req, res);
@@ -307,6 +345,7 @@ export class GatewayServer {
     }
     await this.redis.disconnect();
     this.agentPool.destroyAll();
+    this.metrics.clear();
     this.server.closeIdleConnections?.();
     this.server.closeAllConnections?.();
     await closed;

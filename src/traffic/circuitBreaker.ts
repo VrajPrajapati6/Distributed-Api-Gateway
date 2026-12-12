@@ -15,12 +15,19 @@ interface CircuitEntry {
 export class CircuitBreaker {
   private states = new WeakMap<UpstreamInstance, CircuitEntry>();
   private readonly nowMs: () => number;
+  private onTransition?: (instance: UpstreamInstance, from: CircuitState, to: CircuitState) => void;
 
   constructor(
     private readonly getConfig: (serviceName: string) => CircuitBreakerConfig | undefined,
-    nowMs?: () => number
+    nowMs?: () => number,
+    onTransition?: (instance: UpstreamInstance, from: CircuitState, to: CircuitState) => void
   ) {
     this.nowMs = nowMs ?? (() => performance.now());
+    this.onTransition = onTransition;
+  }
+
+  setOnTransition(hook?: (instance: UpstreamInstance, from: CircuitState, to: CircuitState) => void): void {
+    this.onTransition = hook;
   }
 
   isEnabled(serviceName: string): boolean {
@@ -32,7 +39,7 @@ export class CircuitBreaker {
     if (!cfg?.enabled) return 'CLOSED';
     const entry = this.states.get(instance);
     if (!entry) return 'CLOSED';
-    this.syncCooldown(entry, cfg);
+    this.syncCooldown(entry, instance, cfg);
     return entry.state;
   }
 
@@ -42,7 +49,7 @@ export class CircuitBreaker {
     const entry = this.states.get(instance);
     if (!entry) return true;
 
-    this.syncCooldown(entry, cfg);
+    this.syncCooldown(entry, instance, cfg);
     if (entry.state === 'CLOSED') return true;
     if (entry.state === 'OPEN') return false;
     return entry.halfOpenInFlight < (cfg.halfOpenMaxProbes ?? 1);
@@ -53,7 +60,7 @@ export class CircuitBreaker {
     const cfg = this.getConfig(instance.serviceName);
     if (!cfg?.enabled) return false;
     const entry = this.getOrCreate(instance);
-    this.syncCooldown(entry, cfg);
+    this.syncCooldown(entry, instance, cfg);
     if (entry.state !== 'HALF_OPEN') return false;
     entry.halfOpenInFlight += 1;
     return true;
@@ -72,7 +79,7 @@ export class CircuitBreaker {
     const entry = this.states.get(instance);
     if (!entry) return;
 
-    this.syncCooldown(entry, cfg);
+    this.syncCooldown(entry, instance, cfg);
     if (entry.state === 'CLOSED') {
       entry.failures = 0;
       return;
@@ -84,6 +91,7 @@ export class CircuitBreaker {
         entry.failures = 0;
         entry.halfOpenInFlight = 0;
         entry.halfOpenSuccesses = 0;
+        this.onTransition?.(instance, 'HALF_OPEN', 'CLOSED');
       }
     }
   }
@@ -92,16 +100,16 @@ export class CircuitBreaker {
     const cfg = this.getConfig(instance.serviceName);
     if (!cfg?.enabled) return;
     const entry = this.getOrCreate(instance);
-    this.syncCooldown(entry, cfg);
+    this.syncCooldown(entry, instance, cfg);
 
     if (entry.state === 'HALF_OPEN') {
-      this.tripOpen(entry);
+      this.tripOpen(entry, instance);
       return;
     }
     if (entry.state === 'CLOSED') {
       entry.failures += 1;
       if (entry.failures >= (cfg.failureThreshold ?? 5)) {
-        this.tripOpen(entry);
+        this.tripOpen(entry, instance);
       }
     }
   }
@@ -119,18 +127,23 @@ export class CircuitBreaker {
     return entry;
   }
 
-  private syncCooldown(entry: CircuitEntry, cfg: CircuitBreakerConfig): void {
+  private syncCooldown(entry: CircuitEntry, instance: UpstreamInstance, cfg: CircuitBreakerConfig): void {
     if (entry.state === 'OPEN' && this.nowMs() - entry.openedAtMs >= (cfg.cooldownMs ?? 10_000)) {
       entry.state = 'HALF_OPEN';
       entry.halfOpenInFlight = 0;
       entry.halfOpenSuccesses = 0;
+      this.onTransition?.(instance, 'OPEN', 'HALF_OPEN');
     }
   }
 
-  private tripOpen(entry: CircuitEntry): void {
+  private tripOpen(entry: CircuitEntry, instance: UpstreamInstance): void {
+    const prev = entry.state;
     entry.state = 'OPEN';
     entry.openedAtMs = this.nowMs();
     entry.halfOpenInFlight = 0;
     entry.halfOpenSuccesses = 0;
+    if (prev !== 'OPEN') {
+      this.onTransition?.(instance, prev, 'OPEN');
+    }
   }
 }

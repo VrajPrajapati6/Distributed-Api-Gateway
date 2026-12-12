@@ -10,6 +10,7 @@ import type {
   GatewayConfig,
   HealthCheckConfig,
   LoadBalancingStrategy,
+  ObservabilityConfig,
   RateLimitConfig,
   RateLimitStrategy,
   RedisConfig,
@@ -226,7 +227,19 @@ export function applyEnvOverrides(
     };
   }
 
-  return { ...input, loadBalancing, ewmaAlpha, healthCheck, circuitBreaker, retry, cache, redis, coordination, server, security, rateLimit };
+  let observability = input.observability ? { ...input.observability } : undefined;
+  if (env.GATEWAY_METRICS_ENABLED !== undefined || env.GATEWAY_METRICS_PATH !== undefined) {
+    const parsedEnabled = env.GATEWAY_METRICS_ENABLED !== undefined
+      ? parseEnvBoolean(env.GATEWAY_METRICS_ENABLED)
+      : (observability?.metricsEnabled ?? true);
+    observability = {
+      ...(observability ?? {}),
+      metricsEnabled: parsedEnabled as boolean,
+      ...(env.GATEWAY_METRICS_PATH !== undefined && { metricsPath: env.GATEWAY_METRICS_PATH }),
+    };
+  }
+
+  return { ...input, loadBalancing, ewmaAlpha, healthCheck, circuitBreaker, retry, cache, redis, coordination, observability, server, security, rateLimit };
 }
 
 export function validateGatewayConfig(input: GatewayConfigInput): GatewayConfig {
@@ -259,6 +272,7 @@ export function validateGatewayConfig(input: GatewayConfigInput): GatewayConfig 
   if (input.cache) validateCache(input.cache);
   if (input.redis) validateRedis(input.redis);
   if (input.coordination) validateCoordination(input.coordination);
+  if (input.observability) validateObservability(input.observability);
   if (input.defaultTenantMaxConcurrentRequests !== undefined) {
     assertPositiveInt(input.defaultTenantMaxConcurrentRequests, 'defaultTenantMaxConcurrentRequests');
   }
@@ -322,6 +336,7 @@ export function validateGatewayConfig(input: GatewayConfigInput): GatewayConfig 
     cache: input.cache,
     redis: input.redis,
     coordination: input.coordination,
+    observability: input.observability,
     server,
     security: input.security,
     rateLimit: input.rateLimit,
@@ -507,6 +522,15 @@ function validateCoordination(cfg: CoordinationConfig): void {
   }
   if (cfg.retryIntervalMs !== undefined && cfg.waitTimeoutMs !== undefined && cfg.retryIntervalMs > cfg.waitTimeoutMs) {
     throw new Error('Invalid config: coordination.retryIntervalMs must be <= coordination.waitTimeoutMs');
+  }
+}
+
+function validateObservability(cfg: ObservabilityConfig): void {
+  if (cfg.metricsEnabled !== undefined && typeof cfg.metricsEnabled !== 'boolean') {
+    throw new Error('Invalid config: observability.metricsEnabled must be a boolean');
+  }
+  if (cfg.metricsPath !== undefined && (!cfg.metricsPath.startsWith('/') || cfg.metricsPath.trim() !== cfg.metricsPath)) {
+    throw new Error('Invalid config: observability.metricsPath must start with "/" without surrounding spaces');
   }
 }
 

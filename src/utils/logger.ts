@@ -8,6 +8,7 @@ export interface Logger {
 }
 
 const RANK: Record<LogLevel, number> = { debug: 10, info: 20, warn: 30, error: 40, silent: 100 };
+const REDACTED_KEYS = new Set(['authorization', 'x-api-key', 'password', 'secret', 'token', 'cookie', 'set-cookie']);
 
 /** Minimal structured JSON logger; swap behind the `Logger` interface in later phases. */
 export class StructuredLogger implements Logger {
@@ -25,7 +26,12 @@ export class StructuredLogger implements Logger {
     if (RANK[level] < RANK[this.level]) return;
     const line = JSON.stringify(
       { timestamp: new Date().toISOString(), level, message, ...this.bindings, ...fields },
-      (_k, v) => (v instanceof Error ? { name: v.name, message: v.message, stack: v.stack } : typeof v === 'bigint' ? v.toString() : v)
+      (k, v) => {
+        if (REDACTED_KEYS.has(k.toLowerCase())) return '[REDACTED]';
+        if (v instanceof Error) return { name: v.name, message: v.message, stack: v.stack };
+        if (typeof v === 'bigint') return v.toString();
+        return v;
+      }
     );
     (level === 'error' || level === 'warn' ? process.stderr : process.stdout).write(`${line}\n`);
   }

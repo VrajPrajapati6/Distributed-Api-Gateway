@@ -59,6 +59,7 @@ export class RedisClientManager {
   private lastError: string | undefined;
   private closing = false;
   private readonly factory: RedisClientFactory;
+  private onOperation?: (operation: string, durationMs: number, errored: boolean) => void;
 
   constructor(
     private readonly getConfig: () => RedisConfig | undefined,
@@ -67,6 +68,10 @@ export class RedisClientManager {
   ) {
     this.factory = factory ?? ((opts) => createClient(opts) as unknown as RedisRawClient);
     this.state = this.getConfig()?.enabled ? 'disconnected' : 'disabled';
+  }
+
+  setOnOperation(hook?: (operation: string, durationMs: number, errored: boolean) => void): void {
+    this.onOperation = hook;
   }
 
   getStatus(): RedisStatus {
@@ -200,59 +205,80 @@ export class RedisClientManager {
   }
 
   async get(key: string): Promise<string | null> {
-    return this.requireReadyClient().get(key);
+    return this.measure('get', () => this.requireReadyClient().get(key));
   }
 
   async set(key: string, value: string, ttlSeconds?: number): Promise<void> {
-    const client = this.requireReadyClient();
-    if (ttlSeconds !== undefined) {
-      if (!Number.isFinite(ttlSeconds) || ttlSeconds <= 0) {
-        throw new Error('Redis set ttlSeconds must be a positive number');
+    return this.measure('set', async () => {
+      const client = this.requireReadyClient();
+      if (ttlSeconds !== undefined) {
+        if (!Number.isFinite(ttlSeconds) || ttlSeconds <= 0) {
+          throw new Error('Redis set ttlSeconds must be a positive number');
+        }
+        await client.set(key, value, { expiration: { type: 'EX', value: Math.ceil(ttlSeconds) } });
+        return;
       }
-      await client.set(key, value, { expiration: { type: 'EX', value: Math.ceil(ttlSeconds) } });
-      return;
-    }
-    await client.set(key, value);
+      await client.set(key, value);
+    });
   }
 
   async delete(key: string): Promise<number> {
-    return this.requireReadyClient().del(key);
+    return this.measure('delete', () => this.requireReadyClient().del(key));
   }
 
   async exists(key: string): Promise<boolean> {
-    return (await this.requireReadyClient().exists(key)) > 0;
+    return this.measure('exists', async () => (await this.requireReadyClient().exists(key)) > 0);
   }
 
   async expire(key: string, ttlSeconds: number): Promise<boolean> {
-    if (!Number.isFinite(ttlSeconds) || ttlSeconds <= 0) {
-      throw new Error('Redis expire ttlSeconds must be a positive number');
-    }
-    return (await this.requireReadyClient().expire(key, Math.ceil(ttlSeconds))) === 1;
+    return this.measure('expire', async () => {
+      if (!Number.isFinite(ttlSeconds) || ttlSeconds <= 0) {
+        throw new Error('Redis expire ttlSeconds must be a positive number');
+      }
+      return (await this.requireReadyClient().expire(key, Math.ceil(ttlSeconds))) === 1;
+    });
   }
 
   async ttl(key: string): Promise<number> {
-    return this.requireReadyClient().ttl(key);
+    return this.measure('ttl', () => this.requireReadyClient().ttl(key));
   }
 
   async ping(): Promise<string> {
-    return this.requireReadyClient().ping();
+    return this.measure('ping', () => this.requireReadyClient().ping());
   }
 
   /** Atomic Lua execution seam prepared for upcoming distributed rate limiting / coordination. */
   async eval<T = unknown>(script: string, keys: string[] = [], args: Array<string | number> = []): Promise<T> {
-    const reply = await this.requireReadyClient().eval(script, {
-      keys,
-      arguments: args.map((arg) => String(arg)),
+    return this.measure('eval', async () => {
+      const reply = await this.requireReadyClient().eval(script, {
+        keys,
+        arguments: args.map((arg) => String(arg)),
+      });
+      return reply as T;
     });
-    return reply as T;
   }
 
   async publish(channel: string, message: string): Promise<number> {
-    const client = this.requireReadyClient();
-    if (!client.publish) {
-      throw new ServiceUnavailableError('Redis client does not support Pub/Sub publish');
+    return this.measure('publish', async () => {
+      const client = this.requireReadyClient();
+      if (!client.publish) {
+        throw new ServiceUnavailableError('Redis client does not support Pub/Sub publish');
+      }
+      return client.publish(channel, message);
+    });
+  }
+
+  private async measure<T>(operation: string, fn: () => Promise<T>): Promise<T> {
+    const startNs = process.hrtime.bigint();
+    let errored = false;
+    try {
+      return await fn();
+    } catch (err) {
+      errored = true;
+      throw err;
+    } finally {
+      this.onOperation?.(operation, Number(process.hrtime.bigint() - startNs) / 1_000_000, errored);
     }
-    return client.publish(channel, message);
   }
 
   async subscribe(channel: string, handler: PubSubMessageHandler): Promise<void> {

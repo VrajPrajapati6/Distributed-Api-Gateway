@@ -88,6 +88,11 @@ export interface CoordinationConfig {
   retryIntervalMs?: number;
 }
 
+export interface ObservabilityConfig {
+  metricsEnabled?: boolean;
+  metricsPath?: string;
+}
+
 export interface ServiceConfig {
   name: string;
   instances: UpstreamInstanceConfig[];
@@ -173,6 +178,7 @@ export interface GatewayConfig {
   cache?: CacheConfig;
   redis?: RedisConfig;
   coordination?: CoordinationConfig;
+  observability?: ObservabilityConfig;
   server: ServerConfig;
   security?: SecurityConfig;
   rateLimit?: RateLimitConfig;

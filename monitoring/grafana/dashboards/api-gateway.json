@@ -1,0 +1,182 @@
+{
+  "uid": "api-infra-gateway",
+  "title": "API Infrastructure - Gateway Observability",
+  "tags": ["api-gateway", "prometheus", "nodejs"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "5s",
+  "time": { "from": "now-15m", "to": "now" },
+  "panels": [
+    { "type": "row", "title": "Gateway Overview", "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 }, "collapsed": false },
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Total Request Rate (req/s)",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 1 },
+      "targets": [{ "refId": "A", "expr": "sum(rate(gateway_http_requests_total[1m]))" }],
+      "fieldConfig": { "defaults": { "unit": "reqps", "decimals": 2 } }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Error Rate (4xx/5xx req/s)",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 1 },
+      "targets": [{ "refId": "A", "expr": "sum(rate(gateway_http_requests_total{status_code=~\"4..|5..\"}[1m])) or vector(0)" }],
+      "fieldConfig": { "defaults": { "unit": "reqps", "decimals": 2 } }
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Active HTTP Requests",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 1 },
+      "targets": [{ "refId": "A", "expr": "sum(gateway_http_requests_active)" }],
+      "fieldConfig": { "defaults": { "unit": "none", "decimals": 0 } }
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Redis Connected",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 1 },
+      "targets": [{ "refId": "A", "expr": "min(gateway_redis_connected)" }],
+      "fieldConfig": { "defaults": { "unit": "none", "decimals": 0 } }
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Requests by Status Code",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 5 },
+      "targets": [{ "refId": "A", "expr": "sum by (status_code) (rate(gateway_http_requests_total[1m]))", "legendFormat": "{{status_code}}" }],
+      "fieldConfig": { "defaults": { "unit": "reqps" } }
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Gateway Memory RSS & Heap",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 5 },
+      "targets": [
+        { "refId": "A", "expr": "gateway_process_resident_memory_bytes", "legendFormat": "{{instance}} RSS" },
+        { "refId": "B", "expr": "gateway_process_heap_used_bytes", "legendFormat": "{{instance}} Heap" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "bytes" } }
+    },
+
+    { "type": "row", "title": "Latency", "gridPos": { "h": 1, "w": 24, "x": 0, "y": 12 }, "collapsed": false },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Gateway Request Latency (avg, p50, p95, p99)",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 13 },
+      "targets": [
+        { "refId": "A", "expr": "sum(rate(gateway_http_request_duration_seconds_sum[1m])) / clamp_min(sum(rate(gateway_http_request_duration_seconds_count[1m])), 1)", "legendFormat": "avg" },
+        { "refId": "B", "expr": "histogram_quantile(0.50, sum by (le) (rate(gateway_http_request_duration_seconds_bucket[1m])))", "legendFormat": "p50" },
+        { "refId": "C", "expr": "histogram_quantile(0.95, sum by (le) (rate(gateway_http_request_duration_seconds_bucket[1m])))", "legendFormat": "p95" },
+        { "refId": "D", "expr": "histogram_quantile(0.99, sum by (le) (rate(gateway_http_request_duration_seconds_bucket[1m])))", "legendFormat": "p99" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "s" } }
+    },
+    {
+      "id": 8,
+      "type": "timeseries",
+      "title": "Upstream Request Latency p95 by Service",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 13 },
+      "targets": [
+        { "refId": "A", "expr": "histogram_quantile(0.95, sum by (le, service) (rate(gateway_upstream_request_duration_seconds_bucket[1m])))", "legendFormat": "{{service}} p95" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "s" } }
+    },
+
+    { "type": "row", "title": "Traffic Management", "gridPos": { "h": 1, "w": 24, "x": 0, "y": 20 }, "collapsed": false },
+    {
+      "id": 9,
+      "type": "timeseries",
+      "title": "Rate Limit Decisions (allowed / rejected / error)",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 7, "w": 8, "x": 0, "y": 21 },
+      "targets": [
+        { "refId": "A", "expr": "sum by (result, backend) (rate(gateway_rate_limit_decisions_total[1m]))", "legendFormat": "{{backend}} {{result}}" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "reqps" } }
+    },
+    {
+      "id": 10,
+      "type": "timeseries",
+      "title": "Load Balancer Selections by Backend Instance",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 7, "w": 8, "x": 8, "y": 21 },
+      "targets": [
+        { "refId": "A", "expr": "sum by (service, instance, strategy) (rate(gateway_load_balancer_selections_total[1m]))", "legendFormat": "{{service}}/{{instance}} ({{strategy}})" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "reqps" } }
+    },
+    {
+      "id": 11,
+      "type": "timeseries",
+      "title": "Circuit Breaker State & Retries",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 7, "w": 8, "x": 16, "y": 21 },
+      "targets": [
+        { "refId": "A", "expr": "max by (service, instance) (gateway_circuit_breaker_state)", "legendFormat": "state {{service}}/{{instance}}" },
+        { "refId": "B", "expr": "sum by (service, outcome) (rate(gateway_retry_attempts_total[1m]))", "legendFormat": "retry {{service}} {{outcome}}" },
+        { "refId": "C", "expr": "sum by (service, error_type) (rate(gateway_upstream_errors_total[1m]))", "legendFormat": "err {{service}} {{error_type}}" }
+      ]
+    },
+
+    { "type": "row", "title": "Cache & Redis", "gridPos": { "h": 1, "w": 24, "x": 0, "y": 28 }, "collapsed": false },
+    {
+      "id": 12,
+      "type": "timeseries",
+      "title": "Response Cache Lookups",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 29 },
+      "targets": [
+        { "refId": "A", "expr": "sum by (result, backend) (rate(gateway_cache_requests_total[1m]))", "legendFormat": "{{backend}} {{result}}" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "reqps" } }
+    },
+    {
+      "id": 13,
+      "type": "timeseries",
+      "title": "Redis Operation Latency p95 & Errors",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 29 },
+      "targets": [
+        { "refId": "A", "expr": "histogram_quantile(0.95, sum by (le, operation) (rate(gateway_redis_operation_duration_seconds_bucket[1m])))", "legendFormat": "{{operation}} p95" },
+        { "refId": "B", "expr": "sum by (operation) (rate(gateway_redis_errors_total[1m]))", "legendFormat": "{{operation}} errors/s" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "s" } }
+    },
+
+    { "type": "row", "title": "Multi-Instance Comparison", "gridPos": { "h": 1, "w": 24, "x": 0, "y": 36 }, "collapsed": false },
+    {
+      "id": 14,
+      "type": "timeseries",
+      "title": "Request Rate per Gateway Instance",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 7, "w": 12, "x": 0, "y": 37 },
+      "targets": [
+        { "refId": "A", "expr": "sum by (instance) (rate(gateway_http_requests_total[1m]))", "legendFormat": "{{instance}}" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "reqps" } }
+    },
+    {
+      "id": 15,
+      "type": "timeseries",
+      "title": "p95 Latency per Gateway Instance",
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "gridPos": { "h": 7, "w": 12, "x": 12, "y": 37 },
+      "targets": [
+        { "refId": "A", "expr": "histogram_quantile(0.95, sum by (le, instance) (rate(gateway_http_request_duration_seconds_bucket[1m])))", "legendFormat": "{{instance}} p95" }
+      ],
+      "fieldConfig": { "defaults": { "unit": "s" } }
+    }
+  ]
+}

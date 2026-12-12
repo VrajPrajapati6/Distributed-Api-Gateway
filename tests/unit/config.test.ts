@@ -373,4 +373,22 @@ describe('Configuration & Service Registry', () => {
       })
     ).toThrow(/retryIntervalMs must be <= coordination\.waitTimeoutMs/);
   });
+
+  it('validates observability options and applies GATEWAY_METRICS_* env overrides', () => {
+    const withEnv = validateGatewayConfig(
+      applyEnvOverrides(baseInput, {
+        GATEWAY_METRICS_ENABLED: 'true',
+        GATEWAY_METRICS_PATH: '/internal-metrics',
+      })
+    );
+
+    expect(withEnv.observability).toEqual({
+      metricsEnabled: true,
+      metricsPath: '/internal-metrics',
+    });
+
+    expect(() =>
+      validateGatewayConfig({ ...baseInput, observability: { metricsEnabled: true, metricsPath: 'metrics' } })
+    ).toThrow(/observability\.metricsPath must start with "\/"/);
+  });
 });
